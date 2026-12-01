@@ -197,8 +197,9 @@ test("TC9: Ambiguous RU input returns safe preliminary solve + 2 clarifying chip
   assert.equal(refined.solved.regions.delt_rear, 1.0);
 });
 
-test("TC10: 74-exercise regression audit against Tyaga v3 catalog achieves >=95% primary exact, >=0.93 SFR corr, 74/74 clean verifier, <1ms latency", () => {
-  assert.equal(Object.keys(SEED_KINEMATICS_74).length, 74);
+test("TC10: catalog regression audit against Tyaga v3 catalog achieves >=95% primary exact, >=0.93 SFR corr, 100% clean verifier, <1ms latency", () => {
+  const total = ALL_BIOMECH_PROFILES_V3.length;
+  assert.equal(Object.keys(SEED_KINEMATICS_74).length, total);
 
   let primaryExact = 0;
   let jaccardSum = 0;
@@ -253,13 +254,13 @@ test("TC10: 74-exercise regression audit against Tyaga v3 catalog achieves >=95%
   }
   const avgMs = (performance.now() - t0) / (ITERATIONS * ALL_BIOMECH_PROFILES_V3.length);
 
-  const primaryRatio = primaryExact / 74;
-  const meanJaccard = jaccardSum / 74;
+  const primaryRatio = primaryExact / total;
+  const meanJaccard = jaccardSum / total;
   const corrBase = pearson(sfrBaseV3, sfrBaseV4);
   const corrLL = pearson(sfrLLV3, sfrLLV4);
 
-  assert.equal(verifierClean, 74, `Expected 74/74 clean verifier, got ${verifierClean}/74`);
-  assert.ok(primaryRatio >= 0.95, `Expected primaryExact >= 0.95, got ${primaryExact}/74 (${(primaryRatio * 100).toFixed(1)}%)`);
+  assert.equal(verifierClean, total, `Expected ${total}/${total} clean verifier, got ${verifierClean}/${total}`);
+  assert.ok(primaryRatio >= 0.95, `Expected primaryExact >= 0.95, got ${primaryExact}/${total} (${(primaryRatio * 100).toFixed(1)}%)`);
   assert.ok(meanJaccard >= 0.9, `Expected meanJaccard >= 0.90, got ${(meanJaccard * 100).toFixed(1)}%`);
   assert.ok(corrBase >= 0.88, `Expected SFR base corr >= 0.88, got ${corrBase.toFixed(3)}`);
   assert.ok(corrLL >= 0.9, `Expected SFR LL corr >= 0.90, got ${corrLL.toFixed(3)}`);

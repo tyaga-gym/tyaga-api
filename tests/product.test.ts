@@ -49,6 +49,9 @@ test("all current catalogue exercises have Russian names and aliases; source rel
   assert.equal(exerciseCatalog.search({ text: "РДЛ" })[0].id, "rdl");
   assert.equal(exerciseCatalog.search({ text: "ЖИМ ЛЕЖА" })[0].id, "bench");
   assert.equal(exerciseCatalog.search({ text: "молотки" })[0].id, "hammer");
+  assert.ok(exerciseCatalog.search({ text: "Т-гриф" }).some((e) => e.id === "t-bar-row"));
+  assert.ok(exerciseCatalog.search({ text: "Тяга Т-грифа" }).some((e) => e.id === "t-bar-row"));
+  assert.ok(exerciseCatalog.search({ text: "маятниковый" }).some((e) => e.id === "pendulum-squat"));
 });
 test("timed definitions and missing RIR survive draft reload and do not imply hard sets", () => {
   const row = ru.exercises.find((r) => r.sourceId === 458)!;
