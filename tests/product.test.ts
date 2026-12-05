@@ -11,6 +11,8 @@ import {
   makeWorkout,
   makeSets,
   entrySpec,
+  progressKey,
+  recordingLabel,
   muscleLoad,
   DEFAULT_SETTINGS,
 } from "../src/lib/model";
@@ -49,10 +51,46 @@ test("all current catalogue exercises have Russian names and aliases; source rel
   assert.equal(exerciseCatalog.search({ text: "РДЛ" })[0].id, "rdl");
   assert.equal(exerciseCatalog.search({ text: "ЖИМ ЛЕЖА" })[0].id, "bench");
   assert.equal(exerciseCatalog.search({ text: "молотки" })[0].id, "hammer");
-  assert.ok(exerciseCatalog.search({ text: "Т-гриф" }).some((e) => e.id === "t-bar-row"));
-  assert.ok(exerciseCatalog.search({ text: "Тяга Т-грифа" }).some((e) => e.id === "t-bar-row"));
   assert.ok(exerciseCatalog.search({ text: "маятниковый" }).some((e) => e.id === "pendulum-squat"));
 });
+
+test("T-bar searches find the machine without mixing its load or history with landmine variants", () => {
+  for (const text of ["Т-гриф", "Тяга Т-грифа", "Тяга T‑грифа", "Тгриф", "Т-бар", "Tbar row"]) {
+    assert.equal(exerciseCatalog.search({ text, zone: "back" })[0]?.id, "t-bar-row", text);
+  }
+  assert.equal(exerciseCatalog.search({ text: "landmine row" })[0]?.id, "landmine-row");
+  assert.equal(exerciseCatalog.search({ text: "Meadows row" })[0]?.id, "meadows-row");
+  const ids = ["t-bar-row", "landmine-row", "meadows-row"];
+  for (const id of ids) {
+    const exercise = EXERCISES.find((e) => e.id === id)!;
+    assert.deepEqual(exercise.primary, ["back"]);
+    assert.equal(exercise.recording.loadMode, "machine_stack");
+    assert.equal(exercise.recording.e1rmEligible, false);
+    assert.equal(recordingLabel({ ...entrySpec(id), sets: [] }), "кг блинов");
+    assert.equal(exercise.recording.repsMode, id === "meadows-row" ? "per_side" : "total");
+  }
+  assert.equal(new Set(ids.map((id) => progressKey({ ...entrySpec(id), sets: [] }))).size, ids.length);
+});
+test("four new catalog exercises are searchable and keep their own recording rules", () => {
+  const cases = [
+    { id: "dip-bodyweight", query: "Брусья без веса", primary: ["chest", "triceps"], mode: "bodyweight", implements: 1, reps: "total" },
+    { id: "step-up-db", query: "Подъём на тумбу с гантелями", primary: ["quads", "glutes"], mode: "per_implement", implements: 2, reps: "per_side" },
+    { id: "curl-preacher-machine", query: "Тренажер Скотта", primary: ["biceps"], mode: "machine_stack", implements: 1, reps: "total" },
+    { id: "crunch-machine", query: "Пресс в тренажере", primary: ["core"], mode: "machine_stack", implements: 1, reps: "total" },
+  ] as const;
+  for (const { id, query, primary, mode, implements: count, reps } of cases) {
+    const [exercise] = exerciseCatalog.search({ text: query, zone: primary[0] });
+    assert.equal(exercise?.id, id, query);
+    assert.deepEqual(exercise.primary, primary);
+    assert.equal(exercise.recording.loadMode, mode);
+    assert.equal(exercise.recording.implementCount, count);
+    assert.equal(exercise.recording.repsMode, reps);
+    assert.equal(exercise.recording.e1rmEligible, false);
+    assert.equal(entrySpec(id).recordingSpecRevision, 3);
+  }
+  assert.equal(entrySpec("step-up-db").performedSides, "both");
+});
+
 test("timed definitions and missing RIR survive draft reload and do not imply hard sets", () => {
   const row = ru.exercises.find((r) => r.sourceId === 458)!;
   const e = new WgerExerciseAdapter(ru.release, ru.fetchedAt).toExercise(

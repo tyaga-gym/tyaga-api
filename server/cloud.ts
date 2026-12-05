@@ -2,6 +2,7 @@
 // platform's identity header, people sign in with email and password: web pages
 // carry the session cookie, the Android app sends the same token as Bearer.
 import worker, { handleApi, type Env } from "./index";
+export { RestTimerCoordinator } from "./RestTimerCoordinator";
 import { BodyTooLargeError, json, readTextLimited } from "./http";
 
 const SESSION_MS = 30 * 86400000;

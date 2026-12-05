@@ -27,11 +27,14 @@ import { MeetupRepository } from "./MeetupRepository";
 import { LiveRoomService } from "./LiveRoomService";
 import { BodyweightRepository } from "./BodyweightRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
+import { handleRestPush } from "./RestPushRoutes";
 import { BodyTooLargeError, json, readTextLimited } from "./http";
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
   AI?: Ai;
+  REST_TIMER_DO?: DurableObjectNamespace;
+  VAPID_SUBJECT?: string;
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
@@ -73,6 +76,7 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
     const authResponse = await accounts.handle(request, preReadBody);
     if (authResponse) return authResponse;
     const activeAccount = await accounts.require(request);
+    if (url.pathname.startsWith("/api/push/")) return await handleRestPush(request, env, activeAccount.id, readJson);
     if (url.pathname.startsWith("/api/v4/biomechanics/")) {
       const agentSvc = new BiomechanicsAgentService(env.DB, activeAccount.id, env);
       if (url.pathname === "/api/v4/biomechanics/resolve" && request.method === "POST") {
@@ -193,6 +197,16 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
       if (path === "/api/friends/status" && request.method === "PUT") {
         await friends.status(object(await readJson()));
         return json({ ok: true });
+      }
+      const athleteWorkoutsMatch = path.match(/^\/api\/friends\/athletes\/([^/]+)\/workouts$/);
+      if (athleteWorkoutsMatch && request.method === "GET") {
+        const athleteId = str(decodeURIComponent(athleteWorkoutsMatch[1]), 80, 1);
+        return json(await friends.athleteWorkouts(athleteId));
+      }
+      const workoutDetailMatch = path.match(/^\/api\/friends\/workouts\/([^/]+)$/);
+      if (workoutDetailMatch && request.method === "GET") {
+        const workoutId = str(decodeURIComponent(workoutDetailMatch[1]), 80, 1);
+        return json(await friends.workoutBreakdown(workoutId));
       }
       const match = path.match(/^\/api\/friends\/(connections|kudos)\/([^/]+)$/);
       if (match) {
