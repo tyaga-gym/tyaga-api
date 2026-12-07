@@ -2,7 +2,9 @@ import type { AccountProfile } from "../src/lib/account";
 import {
   FriendsService,
   type Athlete,
+  type FriendAthleteWorkouts,
   type FriendWorkout,
+  type FriendWorkoutBreakdown,
   type FriendsData,
 } from "../src/domain/FriendsService";
 import type { Workout } from "../src/lib/types";
@@ -252,24 +254,132 @@ export class FriendsRepository {
     }
   }
 
-  /** Persists an explicit check-in with a server-owned two-hour expiry. */
-  async status(value: Record<string, unknown>) {
+  /** Manual check-ins from older clients still have their original expiry. */
+  async status(value: Record<string, unknown>, now = Date.now()) {
     if (typeof value.inGym !== "boolean")
       throw new InputError("Укажи статус тренировки");
-    const gym = str(value.gym, 60),
-      focus = str(value.focus, 80);
+    const live = value.source === "workout";
+    const gym = live ? "" : str(value.gym ?? "", 60);
+    const focus = str(value.focus ?? "", 80);
+    const lease = live ? FriendsService.workoutPresenceMs : FriendsService.gymSessionMs;
     await this.profile();
     await this.db
       .prepare(
         "UPDATE social_profiles SET gym = ?, focus = ?, active_until = ? WHERE account_id = ?",
       )
-      .bind(
-        gym,
-        focus,
-        value.inGym ? Date.now() + FriendsService.gymSessionMs : 0,
-        this.account.id,
-      )
+      .bind(gym, value.inGym ? focus : "", value.inGym ? now + lease : 0, this.account.id)
       .run();
+  }
+
+  /** Lists an accepted friend's recent workouts for detailed inspection. */
+  async athleteWorkouts(athleteId: string, now = new Date()): Promise<FriendAthleteWorkouts> {
+    const id = this.account.id;
+    const { start, today } = FriendsService.week(now, this.account.timeZone);
+    const peer = await this.db
+      .prepare(
+        `SELECT a.id, a.platform_id, a.display_name,
+          COALESCE(p.weekly_target, 3) AS weekly_target,
+          COALESCE(p.gym, '') AS gym,
+          COALESCE(p.focus, '') AS focus,
+          COALESCE(p.active_until, 0) AS active_until,
+          (SELECT COUNT(*) FROM workouts w WHERE w.owner_id = a.platform_id AND w.date >= ? AND w.date <= ?) AS week_workouts
+         FROM accounts a
+         LEFT JOIN social_profiles p ON p.account_id = a.id
+         WHERE a.id = ? AND (a.id = ? OR ${connected})`,
+      )
+      .bind(start, today, athleteId, id, id, id)
+      .first<{
+        id: string;
+        platform_id: string;
+        display_name: string;
+        weekly_target: number;
+        gym: string;
+        focus: string;
+        active_until: number;
+        week_workouts: number;
+      }>();
+    if (!peer)
+      throw new AuthError("Напарник не найден.", 404);
+
+    const rows = await this.db
+      .prepare(
+        `SELECT w.id, w.payload,
+          (SELECT COUNT(*) FROM workout_kudos k WHERE k.workout_id = w.id) AS kudos_count,
+          EXISTS(SELECT 1 FROM workout_kudos k WHERE k.workout_id = w.id AND k.account_id = ?) AS given
+         FROM workouts w JOIN accounts a ON a.platform_id = w.owner_id
+         WHERE w.owner_id = ? AND a.id = ? AND (a.id = ? OR ${connected})
+         ORDER BY w.date DESC, w.updated_at DESC, w.id LIMIT 20`,
+      )
+      .bind(id, peer.platform_id, peer.id, id, id, id)
+      .all<{
+        id: string;
+        payload: string;
+        kudos_count: number;
+        given: number;
+      }>();
+
+    return {
+      athlete: {
+        id: peer.id,
+        displayName: peer.display_name,
+        gym: peer.gym,
+        focus: peer.focus,
+        activeUntil: peer.active_until,
+        weekWorkouts: peer.week_workouts,
+        weeklyTarget: peer.weekly_target,
+      },
+      workouts: rows.results.map((row): FriendWorkout => {
+        const workout = JSON.parse(row.payload) as Workout;
+        return {
+          id: row.id,
+          athleteId: peer.id,
+          displayName: peer.display_name,
+          name: workout.name,
+          date: workout.date,
+          duration: workout.duration,
+          ...FriendsService.workout(workout),
+          kudosCount: row.kudos_count,
+          hasGivenKudos: !!row.given,
+        };
+      }),
+      serverTime: now.getTime(),
+    };
+  }
+
+  /** Returns sanitized exercise & set breakdown for one authorized workout. */
+  async workoutBreakdown(workoutId: string): Promise<FriendWorkoutBreakdown> {
+    const id = this.account.id;
+    const row = await this.db
+      .prepare(
+        `SELECT w.id, w.payload, a.id AS athlete_id, a.display_name,
+          (SELECT COUNT(*) FROM workout_kudos k WHERE k.workout_id = w.id) AS kudos_count,
+          EXISTS(SELECT 1 FROM workout_kudos k WHERE k.workout_id = w.id AND k.account_id = ?) AS given
+         FROM workouts w
+         JOIN accounts a ON a.platform_id = w.owner_id
+         WHERE w.id = ? AND (a.id = ? OR ${connected})`,
+      )
+      .bind(id, workoutId, id, id, id)
+      .first<{
+        id: string;
+        payload: string;
+        athlete_id: string;
+        display_name: string;
+        kudos_count: number;
+        given: number;
+      }>();
+    if (!row)
+      throw new AuthError(
+        "Тренировка напарника недоступна. Обнови ленту.",
+        404,
+      );
+    const workout = JSON.parse(row.payload) as Workout;
+    return FriendsService.workoutBreakdown(workout, {
+      id: row.id,
+      athleteId: row.athlete_id,
+      displayName: row.display_name,
+      kudosCount: row.kudos_count,
+      hasGivenKudos: !!row.given,
+    });
   }
 
   /** Sets a reaction idempotently, authorizing friendship inside the insert. */

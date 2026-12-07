@@ -23,6 +23,22 @@
 			"migrations_dir": "drizzle"
 		}
 	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "REST_TIMER_DO",
+				"class_name": "RestTimerCoordinator"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"RestTimerCoordinator"
+			]
+		}
+	],
 	"ai": {
 		"binding": "AI"
 	}
