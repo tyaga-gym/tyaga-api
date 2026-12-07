@@ -192,28 +192,6 @@ export class BiomechanicsAgentService {
     if (!verified.passed) {
       return { ok: false, verification: verified };
     }
-    const now = Date.now();
-    try {
-      await this.db
-        .prepare(
-          `INSERT INTO exercise_user_overrides (user_id, canonical_slug, execution_json, descriptor_patch, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5)
-           ON CONFLICT(user_id, canonical_slug) DO UPDATE SET
-             execution_json = excluded.execution_json,
-             descriptor_patch = excluded.descriptor_patch,
-             updated_at = excluded.updated_at`,
-        )
-        .bind(
-          this.userId,
-          body.canonicalSlug,
-          body.executionPatch ? JSON.stringify(body.executionPatch) : null,
-          JSON.stringify(updatedDescriptor),
-          now,
-        )
-        .run();
-    } catch {
-      // Игнорируем FK-промах для временных оффлайн-слагов, ещё не попавших в canonical_cache
-    }
     return {
       ok: true,
       solved: verified.correctedResult,

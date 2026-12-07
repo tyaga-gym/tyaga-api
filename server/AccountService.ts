@@ -237,6 +237,7 @@ export class AccountService {
       this.db.prepare("DELETE FROM exercise_user_overrides WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM agent_telemetry_logs WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM nutrition_profiles WHERE user_id = ?").bind(accountId),
+      this.db.prepare("DELETE FROM user_preferences WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM auth_limits WHERE platform_id IN (?, ?, ?)").bind(ownerId, `live_join:${accountId}`, `social:${accountId}`),
       this.db.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
     ]);

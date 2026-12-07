@@ -26,6 +26,8 @@ import { SharedProgramRepository } from "./SharedProgramRepository";
 import { MeetupRepository } from "./MeetupRepository";
 import { LiveRoomService } from "./LiveRoomService";
 import { BodyweightRepository } from "./BodyweightRepository";
+import { NutritionRepository } from "./NutritionRepository";
+import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
 import { BodyTooLargeError, json, readTextLimited } from "./http";
 export interface Env {
@@ -145,6 +147,20 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
         return result.saved?json({document:result.saved}):json({error:"Замер изменён на другом устройстве. Выбери версию для сохранения.",document:result.current},409);
       }
       return json({error:"Не найдено"},404);
+    }
+    if (url.pathname === "/api/nutrition" || url.pathname.startsWith("/api/nutrition/")) {
+      const nutrition = new NutritionRepository(env.DB, activeAccount.id);
+      if (url.pathname === "/api/nutrition" && request.method === "GET") return json(await nutrition.read());
+      if (url.pathname === "/api/nutrition" && request.method === "PUT") return json(await nutrition.save(await readJson()));
+      if (url.pathname === "/api/nutrition/checkins" && request.method === "GET") return json(await nutrition.listCheckins());
+      if (url.pathname === "/api/nutrition/checkins" && request.method === "POST") return json(await nutrition.saveCheckin(await readJson()));
+      return json({ error: "Не найдено" }, 404);
+    }
+    if (url.pathname === "/api/preferences") {
+      const prefs = new PreferencesRepository(env.DB, activeAccount.id);
+      if (request.method === "GET") return json(await prefs.read());
+      if (request.method === "PUT") return json(await prefs.save(await readJson()));
+      return json({ error: "Не найдено" }, 404);
     }
     if (url.pathname === "/api/friends/live" || url.pathname.startsWith("/api/friends/live/")) {
       const live = new LiveRoomService(env.DB, activeAccount.id);
@@ -552,15 +568,14 @@ export default {
     headers.set("X-Content-Type-Options", "nosniff");
     headers.set("X-Frame-Options", "DENY");
     headers.set("Referrer-Policy", "same-origin");
+    headers.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set(
       "Content-Security-Policy",
-      // connect-src: MediaPipe-модель анализа техники лежит на storage.googleapis.com
-      // (src/services/PoseVideoAnalysis.ts). media-src/img-src включают blob: для
-      // локального видео предпросмотра (PoseAnalysisPanel.tsx: URL.createObjectURL).
-      // React style-атрибуты применяются через CSSOM и не требуют 'unsafe-inline'.
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://storage.googleapis.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+      // React style attributes use CSSOM and do not require 'unsafe-inline'. img-src keeps blob: for ShareStoryCardModal canvas export.
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     );
-    headers.set("Permissions-Policy", "geolocation=(), microphone=()");
+    headers.set("Permissions-Policy", "camera=(), geolocation=(), microphone=()");
     return new Response(response.body, { status: response.status, headers });
   },
 };
