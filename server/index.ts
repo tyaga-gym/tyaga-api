@@ -21,6 +21,7 @@ import { ImportReceiptService } from "./ImportReceiptService";
 import { BackupImportService } from "./BackupImportService";
 import { exerciseById } from "../src/lib/model";
 import { AccountService, AuthError } from "./AccountService";
+import type { AccountProfile } from "../src/lib/account";
 import { FriendsRepository } from "./FriendsRepository";
 import { SharedProgramRepository } from "./SharedProgramRepository";
 import { MeetupRepository } from "./MeetupRepository";
@@ -77,7 +78,39 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
     const accounts = new AccountService(env.DB, userId, env.onSessionToken);
     const authResponse = await accounts.handle(request, preReadBody);
     if (authResponse) return authResponse;
-    const activeAccount = await accounts.require(request);
+    // Skip Set-Cookie sliding refresh on /api/exercises so SW catalog cache never stores session tokens.
+    const activeAccount = await accounts.require(request, { refreshCookie: url.pathname !== "/api/exercises" });
+    const response = await handleAuthorizedApi(request, env, url, userId, activeAccount, readJson);
+    return accounts.withRefreshedSession(request, response);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) return json({ error: error.message }, 413);
+    if (error instanceof AuthError) return json({ error: error.message }, error.status);
+    if (error instanceof InputError) return json({ error: error.message }, 400);
+    if (error instanceof URIError) return json({ error: "Некорректный адрес" }, 400);
+    if (error instanceof SyntaxError)
+      return json({ error: "Некорректный JSON" }, 400);
+    console.error(
+      "Workout storage request failed",
+      error instanceof Error ? error.message : "unknown",
+    );
+    return json(
+      {
+        error:
+          "Не удалось обратиться к хранилищу. Форма остаётся открытой — попробуйте ещё раз.",
+      },
+      503,
+    );
+  }
+}
+
+async function handleAuthorizedApi(
+  request: Request,
+  env: Env,
+  url: URL,
+  userId: string,
+  activeAccount: AccountProfile,
+  readJson: () => Promise<unknown>,
+): Promise<Response> {
     if (url.pathname.startsWith("/api/push/")) return await handleRestPush(request, env, activeAccount.id, readJson);
     if (url.pathname.startsWith("/api/v4/biomechanics/")) {
       const agentSvc = new BiomechanicsAgentService(env.DB, activeAccount.id, env);
@@ -452,9 +485,17 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
         .bind(userId)
         .first<{ payload: string }>();
       const input = await readJson();
-      const externalIds = Array.isArray(input?.exercises)
-        ? input.exercises.map((e: { exerciseId?: unknown }) =>
-            typeof e?.exerciseId === "string" ? e.exerciseId : "",
+      const rawExercises =
+        input && typeof input === "object"
+          ? (input as { exercises?: unknown }).exercises
+          : undefined;
+      const externalIds = Array.isArray(rawExercises)
+        ? rawExercises.map((e) =>
+            e &&
+            typeof e === "object" &&
+            typeof (e as { exerciseId?: unknown }).exerciseId === "string"
+              ? (e as { exerciseId: string }).exerciseId
+              : "",
           )
         : [];
       const importedExercises = await definitions(externalIds);
@@ -534,25 +575,6 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
       return json({ deleted: id });
     }
     return json({ error: "Не найдено" }, 404);
-  } catch (error) {
-    if (error instanceof BodyTooLargeError) return json({ error: error.message }, 413);
-    if (error instanceof AuthError) return json({ error: error.message }, error.status);
-    if (error instanceof InputError) return json({ error: error.message }, 400);
-    if (error instanceof URIError) return json({ error: "Некорректный адрес" }, 400);
-    if (error instanceof SyntaxError)
-      return json({ error: "Некорректный JSON" }, 400);
-    console.error(
-      "Workout storage request failed",
-      error instanceof Error ? error.message : "unknown",
-    );
-    return json(
-      {
-        error:
-          "Не удалось обратиться к хранилищу. Форма остаётся открытой — попробуйте ещё раз.",
-      },
-      503,
-    );
-  }
 }
 async function readBody(request: Request, preReadBody?: string) {
   const body = preReadBody ?? (await readTextLimited(request, MAX_BODY_BYTES));

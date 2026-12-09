@@ -33,8 +33,10 @@ function parseDeviceLabel(ua: string): string {
   return os ? `${browser} · ${os}` : browser;
 }
 const SESSION_MS = 30 * 86400000;
+const COOKIE_REFRESH_MS = 86_400_000;
 const PBKDF2_LEGACY_ITERATIONS = 100_000;
-const PBKDF2_ITERATIONS = 600_000;
+// Cloudflare Workers Web Crypto caps PBKDF2 at 100,000 iterations in production.
+const PBKDF2_ITERATIONS = 100_000;
 const PBKDF2_PREFIX = "pbkdf2$";
 const cookieName = (request: Request) => new URL(request.url).protocol === "https:" ? "__Host-tyaga_session" : "tyaga_session";
 const EMBEDDED_COOKIE = "__Host-tyaga_embedded";
@@ -94,6 +96,7 @@ export class AuthError extends Error {
   constructor(message: string, public status = 401) { super(message); }
 }
 export class AccountService {
+  private refreshedToken: string | null = null;
   // onSession lets an in-app host (the Android build) keep the token: a browser
   // cannot read Set-Cookie from a Response it constructed itself.
   constructor(private db: D1Database, private platformId: string, private onSession?: (token: string) => void) {}
@@ -111,43 +114,60 @@ export class AccountService {
     const token = tokens[0];
     return token && /^[a-f0-9]{64}$/.test(token) ? token : null;
   }
-  async authenticated(request: Request): Promise<AccountProfile | null> {
+  async authenticated(request: Request, options: { refreshCookie?: boolean } = {}): Promise<AccountProfile | null> {
+    const refreshCookie = options.refreshCookie ?? true;
     const token = this.token(request);
     if (!token) return null;
     const tokenHash = await hash(token);
     const now = Date.now();
-    const row = await this.db.prepare("SELECT accounts.*, sessions.last_seen_at AS session_last_seen_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND accounts.platform_id = ?")
-      .bind(tokenHash, now, this.platformId).first<AccountRow & { session_last_seen_at: number | null }>();
+    const row = await this.db
+      .prepare(
+        "SELECT accounts.*, sessions.last_seen_at AS session_last_seen_at, sessions.expires_at AS session_expires_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND accounts.platform_id = ?",
+      )
+      .bind(tokenHash, now, this.platformId)
+      .first<AccountRow & { session_last_seen_at: number | null; session_expires_at: number }>();
     if (!row) return null;
-    if (!row.session_last_seen_at || now - row.session_last_seen_at >= SESSION_TOUCH_MS) {
-      if (this.platformId === "device") {
-        await this.db
-          .prepare("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?")
-          .bind(now, now + SESSION_MS, tokenHash)
-          .run();
-      } else {
-        await this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?").bind(now, tokenHash).run();
-      }
+    const cookieStale = row.session_expires_at <= now + SESSION_MS - COOKIE_REFRESH_MS;
+    const touchDue = !row.session_last_seen_at || now - row.session_last_seen_at >= SESSION_TOUCH_MS;
+    if (refreshCookie && (touchDue || cookieStale)) {
+      await this.db
+        .prepare("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?")
+        .bind(now, now + SESSION_MS, tokenHash)
+        .run();
+      if (cookieStale) this.refreshedToken = token;
+    } else if (touchDue) {
+      await this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?").bind(now, tokenHash).run();
     }
     return profile(row);
   }
-  async require(request: Request) {
-    const account = await this.authenticated(request);
+  async require(request: Request, options: { refreshCookie?: boolean } = {}) {
+    const account = await this.authenticated(request, options);
     if (!account) throw new AuthError("Войди в Тягу. Черновик тренировки остаётся на этом устройстве.");
     return account;
   }
+  withRefreshedSession(request: Request, response: Response): Response {
+    if (!this.refreshedToken || response.headers.has("Set-Cookie")) return response;
+    const headers = new Headers(response.headers);
+    this.appendSessionCookies(headers, request, this.refreshedToken);
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  }
   private cookie(request: Request, value: string, maxAge: number) {
     return `${cookieName(request)}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${new URL(request.url).protocol === "https:" ? "; Secure" : ""}`;
+  }
+  private appendSessionCookies(headers: Headers, request: Request, token: string) {
+    const maxAge = token ? SESSION_MS / 1000 : 0;
+    headers.append("Set-Cookie", this.cookie(request, token, maxAge));
+    if (new URL(request.url).protocol === "https:")
+      headers.append("Set-Cookie", `${EMBEDDED_COOKIE}=${token}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`);
+    if (!token) headers.set("Clear-Site-Data", '"cookies"');
   }
   private reply(data: unknown, request: Request, token?: string, status = 200) {
     const headers = new Headers({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
     if (token !== undefined) {
       this.onSession?.(token);
-      const maxAge = token ? SESSION_MS / 1000 : 0;
-      headers.append("Set-Cookie", this.cookie(request, token, maxAge));
-      if (new URL(request.url).protocol === "https:")
-        headers.append("Set-Cookie", `${EMBEDDED_COOKIE}=${token}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`);
-      if (!token) headers.set("Clear-Site-Data", '"cookies"');
+      this.appendSessionCookies(headers, request, token);
+    } else if (this.refreshedToken) {
+      this.appendSessionCookies(headers, request, this.refreshedToken);
     }
     return new Response(JSON.stringify(data), { status, headers });
   }
@@ -270,8 +290,11 @@ export class AccountService {
     if (path === "/api/auth/account" && request.method === "DELETE") {
       return this.deleteAccount(request, rawBody);
     }
-    if (path === "/api/auth/session" && request.method === "GET")
-      return this.reply({ registered: !!(await this.account()), profile: await this.authenticated(request) }, request);
+    if (path === "/api/auth/session" && request.method === "GET") {
+      const registered = !!(await this.account());
+      const active = await this.authenticated(request);
+      return this.reply({ registered, profile: active }, request);
+    }
     if (path === "/api/auth/sessions" && request.method === "GET") {
       const current = await this.require(request);
       const currentHash = await hash(this.token(request)!);

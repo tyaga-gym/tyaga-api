@@ -87,16 +87,20 @@ test("authentication attempt limits are persisted and cannot be bypassed by remo
     assert.equal((await call("/api/auth/register","POST",credentials)).status,201);
   } finally { await mf.dispose(); }
 });
-test("PBKDF2 uses 600k iterations for new accounts and transparently upgrades legacy 100k hashes on login", async () => {
+test("PBKDF2 stays within Cloudflare Workers 100k iteration limit and upgrades legacy raw-hex hashes on login", async () => {
   const { mf, db, call } = await setup();
   try {
     const reg = await call("/api/auth/register", "POST", credentials);
     assert.equal(reg.status, 201);
     const fresh = await db.prepare("SELECT id, password_hash, salt FROM accounts").first<{ id: string; password_hash: string; salt: string }>();
     assert.ok(fresh);
-    assert.match(fresh.password_hash, /^pbkdf2\$600000\$[a-f0-9]{64}$/);
+    assert.match(fresh.password_hash, /^pbkdf2\$100000\$[a-f0-9]{64}$/);
 
-    // Simulate a legacy 100k raw-hex hash stored before the upgrade.
+    // Unknown email check also runs within the 100k limit instead of crashing in production.
+    const unknown = await call("/api/auth/login", "POST", { email: "nobody@example.test", password: credentials.password });
+    assert.equal(unknown.status, 401);
+
+    // Simulate a legacy 100k raw-hex hash stored before the pbkdf2$ prefix existed.
     const legacySalt = "0123456789abcdef0123456789abcdef";
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(credentials.password), "PBKDF2", false, ["deriveBits"]);
     const legacyBits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(legacySalt), iterations: 100000 }, key, 256);
@@ -108,15 +112,15 @@ test("PBKDF2 uses 600k iterations for new accounts and transparently upgrades le
     const stillLegacy = await db.prepare("SELECT password_hash, salt FROM accounts WHERE id = ?").bind(fresh.id).first<{ password_hash: string; salt: string }>();
     assert.equal(stillLegacy?.password_hash, legacyHex);
 
-    // Correct password succeeds and seamlessly migrates the stored hash to 600k with a fresh salt.
+    // Correct password succeeds and seamlessly migrates the stored hash to self-describing pbkdf2$100000$ with a fresh salt.
     const ok = await call("/api/auth/login", "POST", credentials);
     assert.equal(ok.status, 200);
     const upgraded = await db.prepare("SELECT password_hash, salt FROM accounts WHERE id = ?").bind(fresh.id).first<{ password_hash: string; salt: string }>();
     assert.ok(upgraded);
-    assert.match(upgraded.password_hash, /^pbkdf2\$600000\$[a-f0-9]{64}$/);
+    assert.match(upgraded.password_hash, /^pbkdf2\$100000\$[a-f0-9]{64}$/);
     assert.notEqual(upgraded.salt, legacySalt);
 
-    // Subsequent login works against the upgraded 600k hash.
+    // Subsequent login works against the upgraded hash.
     assert.equal((await call("/api/auth/login", "POST", credentials)).status, 200);
   } finally {
     await mf.dispose();
@@ -186,6 +190,40 @@ test("active session management lists devices, revokes individual/other sessions
     assert.equal(revAll.status, 200);
     assert.equal(revAll.headers.get("Clear-Site-Data"), '"cookies"');
     assert.equal((await call("/api/data", "GET", undefined, cookieLaptop)).status, 401);
+  } finally {
+    await mf.dispose();
+  }
+});
+test("web sessions slide expires_at and refresh cookies on activity without leaking cookies onto /api/exercises", async () => {
+  const { mf, db, call } = await setup();
+  try {
+    const reg = await call("/api/auth/register", "POST", credentials);
+    assert.equal(reg.status, 201);
+    const cookie = cookieOf(reg);
+    const dayMs = 86_400_000;
+    const staleExpiry = Date.now() + 2 * dayMs;
+    const twoDaysAgo = Date.now() - 2 * dayMs;
+    await db.prepare("UPDATE sessions SET last_seen_at = ?, expires_at = ?").bind(twoDaysAgo, staleExpiry).run();
+
+    // /api/exercises never emits Set-Cookie (SW caches it) and leaves cookie refresh for /api/data or /api/auth/session.
+    const catalogRes = await call("/api/exercises", "GET", undefined, cookie);
+    assert.equal(catalogRes.status, 200);
+    assert.equal(catalogRes.headers.getSetCookie().length, 0);
+
+    // Next normal API call slides expires_at forward by 30 days and renews both session cookies.
+    const dataRes = await call("/api/data", "GET", undefined, cookie);
+    assert.equal(dataRes.status, 200);
+    const setCookies = dataRes.headers.getSetCookie();
+    assert.equal(setCookies.length, 2);
+    assert.match(setCookies[0], /^__Host-tyaga_session=[a-f0-9]{64};.*Max-Age=2592000/);
+    assert.match(setCookies[1], /^__Host-tyaga_embedded=[a-f0-9]{64};.*Max-Age=2592000/);
+    const row = await db.prepare("SELECT expires_at FROM sessions").first<{ expires_at: number }>();
+    assert.ok(row && row.expires_at > Date.now() + 29 * dayMs);
+
+    // Immediate follow-up request does not spam Set-Cookie again within the same 24h window.
+    const secondRes = await call("/api/auth/session", "GET", undefined, cookie);
+    assert.equal(secondRes.status, 200);
+    assert.equal(secondRes.headers.getSetCookie().length, 0);
   } finally {
     await mf.dispose();
   }

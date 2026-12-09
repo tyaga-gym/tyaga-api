@@ -5,7 +5,6 @@ import worker, { handleApi, type Env } from "./index";
 export { RestTimerCoordinator } from "./RestTimerCoordinator";
 import { BodyTooLargeError, json, readTextLimited } from "./http";
 
-const SESSION_MS = 30 * 86400000;
 const MAX_BODY_BYTES = 500_000;
 const MAX_AUTH_BODY_BYTES = 12_000;
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -83,9 +82,6 @@ async function api(request: Request, env: Env, url: URL) {
       .first<{ platform: string; expires: number }>();
     if (session && session.expires > Date.now()) {
       platformId = session.platform;
-      // The phone stays signed in while it keeps syncing.
-      if (auth.bearer && session.expires - Date.now() < SESSION_MS / 2)
-        await env.DB.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ?").bind(Date.now() + SESSION_MS, hash).run();
     }
   }
   const authPost = request.method === "POST" && AUTH_POSTS.includes(url.pathname);
