@@ -228,3 +228,26 @@ test("web sessions slide expires_at and refresh cookies on activity without leak
     await mf.dispose();
   }
 });
+test("valid primary session cookie beats a stale embedded cookie and heals it while still rejecting duplicate same-name cookies", async () => {
+  const { mf, call } = await setup();
+  try {
+    const reg = await call("/api/auth/register", "POST", credentials);
+    assert.equal(reg.status, 201);
+    const primaryCookie = cookieOf(reg);
+    const staleEmbedded = "__Host-tyaga_embedded=" + "f".repeat(64);
+
+    // Embedded stale cookie listed BEFORE valid primary cookie still authenticates cleanly and refreshes both cookies.
+    const healedRes = await call("/api/data", "GET", undefined, `${staleEmbedded}; ${primaryCookie}`);
+    assert.equal(healedRes.status, 200);
+    const setCookies = healedRes.headers.getSetCookie();
+    assert.equal(setCookies.length, 2);
+    assert.match(setCookies[0], new RegExp("^" + primaryCookie.replace("=", "=")));
+    assert.match(setCookies[1], /^__Host-tyaga_embedded=[a-f0-9]{64};/);
+
+    // Duplicate same-name cookies with differing values are still rejected as ambiguous (401).
+    const dupRes = await call("/api/data", "GET", undefined, `${primaryCookie}; __Host-tyaga_session=${"0".repeat(64)}`);
+    assert.equal(dupRes.status, 401);
+  } finally {
+    await mf.dispose();
+  }
+});

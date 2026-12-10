@@ -3,11 +3,10 @@
 // carry the session cookie, the Android app sends the same token as Bearer.
 import worker, { handleApi, type Env } from "./index";
 export { RestTimerCoordinator } from "./RestTimerCoordinator";
-import { BodyTooLargeError, json, readTextLimited } from "./http";
+import { BodyTooLargeError, extractSessionToken, json, readTextLimited, withD1Retry } from "./http";
 
 const MAX_BODY_BYTES = 500_000;
 const MAX_AUTH_BODY_BYTES = 12_000;
-const TOKEN = /^[a-f0-9]{64}$/;
 const AUTH_POSTS = ["/api/auth/register", "/api/auth/login", "/api/auth/recover"];
 // No credentials ever cross origins: the app authenticates with a Bearer token,
 // so a wildcard origin cannot be used to ride on someone's cookie.
@@ -35,16 +34,8 @@ function withCors(response: Response, exposeToken = false): Response {
 }
 
 function sessionToken(request: Request, url: URL) {
-  const bearer = request.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
-  if (bearer) return { token: bearer, bearer: true };
-  const allowed = url.protocol === "https:"
-    ? new Set(["__Host-tyaga_session", "__Host-tyaga_embedded"])
-    : new Set(["__Host-tyaga_session", "tyaga_session"]);
-  const cookie = (request.headers.get("Cookie") ?? "")
-    .split(";")
-    .map((s) => s.trim().split("="))
-    .find(([name]) => allowed.has(name));
-  return cookie && TOKEN.test(cookie[1] ?? "") ? { token: cookie[1], bearer: false } : null;
+  const match = extractSessionToken(request, { url, allowBearer: true });
+  return match ? { token: match.token, bearer: match.bearer } : null;
 }
 
 /**
@@ -54,20 +45,24 @@ function sessionToken(request: Request, url: URL) {
  */
 const ipKey = (request: Request) => "ip:" + (request.headers.get("CF-Connecting-IP") ?? "unknown");
 async function ipFailures(env: Env, request: Request) {
-  const row = await env.DB.prepare("SELECT attempts, window_start FROM auth_limits WHERE platform_id = ?")
-    .bind(ipKey(request))
-    .first<{ attempts: number; window_start: number }>();
+  const row = await withD1Retry(() =>
+    env.DB.prepare("SELECT attempts, window_start FROM auth_limits WHERE platform_id = ?")
+      .bind(ipKey(request))
+      .first<{ attempts: number; window_start: number }>(),
+  );
   if (!row) return 0;
   return row.window_start < Date.now() - 900000 ? 0 : row.attempts;
 }
 async function noteIpFailure(env: Env, request: Request) {
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM auth_limits WHERE window_start < ?").bind(now - 86_400_000),
-    env.DB.prepare(
-      "INSERT INTO auth_limits (platform_id,attempts,window_start) VALUES (?,1,?) ON CONFLICT(platform_id) DO UPDATE SET attempts = CASE WHEN auth_limits.window_start < ? THEN 1 ELSE auth_limits.attempts + 1 END, window_start = CASE WHEN auth_limits.window_start < ? THEN excluded.window_start ELSE auth_limits.window_start END",
-    ).bind(ipKey(request), now, now - 900000, now - 900000),
-  ]);
+  await withD1Retry(() =>
+    env.DB.batch([
+      env.DB.prepare("DELETE FROM auth_limits WHERE window_start < ?").bind(now - 86_400_000),
+      env.DB.prepare(
+        "INSERT INTO auth_limits (platform_id,attempts,window_start) VALUES (?,1,?) ON CONFLICT(platform_id) DO UPDATE SET attempts = CASE WHEN auth_limits.window_start < ? THEN 1 ELSE auth_limits.attempts + 1 END, window_start = CASE WHEN auth_limits.window_start < ? THEN excluded.window_start ELSE auth_limits.window_start END",
+      ).bind(ipKey(request), now, now - 900000, now - 900000),
+    ]),
+  ).catch(() => {});
 }
 
 async function api(request: Request, env: Env, url: URL) {
@@ -75,11 +70,13 @@ async function api(request: Request, env: Env, url: URL) {
   let platformId: string | undefined;
   if (auth) {
     const hash = await sha256(auth.token);
-    const session = await env.DB.prepare(
-      "SELECT accounts.platform_id AS platform, sessions.expires_at AS expires FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ?",
-    )
-      .bind(hash)
-      .first<{ platform: string; expires: number }>();
+    const session = await withD1Retry(() =>
+      env.DB.prepare(
+        "SELECT accounts.platform_id AS platform, sessions.expires_at AS expires FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ?",
+      )
+        .bind(hash)
+        .first<{ platform: string; expires: number }>(),
+    );
     if (session && session.expires > Date.now()) {
       platformId = session.platform;
     }
@@ -104,7 +101,9 @@ async function api(request: Request, env: Env, url: URL) {
       /* AccountService answers malformed JSON itself */
     }
     const owner = email
-      ? await env.DB.prepare("SELECT platform_id FROM accounts WHERE email = ?").bind(email).first<{ platform_id: string }>()
+      ? await withD1Retry(() =>
+          env.DB.prepare("SELECT platform_id FROM accounts WHERE email = ?").bind(email).first<{ platform_id: string }>(),
+        )
       : null;
     if (url.pathname === "/api/auth/register" && owner)
       return json({ error: "Эта почта уже зарегистрирована. Войди с ней." }, 409);

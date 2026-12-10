@@ -1,5 +1,5 @@
 import { InputError, object, str, num } from "./validation";
-import { readTextLimited } from "./http";
+import { extractSessionToken, readTextLimited, withD1Retry } from "./http";
 import type { AccountProfile, SessionDevice } from "../src/lib/account";
 
 type AccountRow = {
@@ -62,7 +62,18 @@ function parsePasswordHash(stored: string): { iterations: number; digest: string
 }
 async function verifyPassword(secret: string, salt: string, stored: string): Promise<{ ok: boolean; needsUpgrade: boolean }> {
   const parsed = parsePasswordHash(stored);
-  const actual = await derivePbkdf2(secret, salt, parsed.iterations);
+  let actual: string;
+  try {
+    actual = await derivePbkdf2(secret, salt, parsed.iterations);
+  } catch (error) {
+    if (error instanceof Error && error.name === "NotSupportedError") {
+      throw new AuthError(
+        "Параметры пароля устарели для сервера. Восстанови доступ через «Забыл пароль» по коду восстановления.",
+        422,
+      );
+    }
+    throw error;
+  }
   const ok = equal(actual, parsed.digest);
   return { ok, needsUpgrade: ok && parsed.legacy };
 }
@@ -101,43 +112,48 @@ export class AccountService {
   // cannot read Set-Cookie from a Response it constructed itself.
   constructor(private db: D1Database, private platformId: string, private onSession?: (token: string) => void) {}
   private account() {
-    return this.db.prepare("SELECT * FROM accounts WHERE platform_id = ?").bind(this.platformId).first<AccountRow>();
+    return withD1Retry(() =>
+      this.db.prepare("SELECT * FROM accounts WHERE platform_id = ?").bind(this.platformId).first<AccountRow>(),
+    );
+  }
+  private tokenMatch(request: Request) {
+    return extractSessionToken(request);
   }
   private token(request: Request) {
-    // The partitioned cookie permits an embedded Site without enabling a
-    // shared third-party cookie. Direct visits use the stricter first cookie.
-    const names = new URL(request.url).protocol === "https:"
-      ? [cookieName(request), EMBEDDED_COOKIE] : [cookieName(request)];
-    const values = (request.headers.get("Cookie") ?? "").split(";").map(s => s.trim());
-    const tokens = names.flatMap(name => values.filter(s => s.startsWith(name + "=")).map(s => s.slice(name.length + 1)));
-    if (new Set(tokens).size !== 1) return null;
-    const token = tokens[0];
-    return token && /^[a-f0-9]{64}$/.test(token) ? token : null;
+    return this.tokenMatch(request)?.token ?? null;
   }
   async authenticated(request: Request, options: { refreshCookie?: boolean } = {}): Promise<AccountProfile | null> {
     const refreshCookie = options.refreshCookie ?? true;
-    const token = this.token(request);
+    const match = this.tokenMatch(request);
+    const token = match?.token ?? null;
     if (!token) return null;
     const tokenHash = await hash(token);
     const now = Date.now();
-    const row = await this.db
-      .prepare(
-        "SELECT accounts.*, sessions.last_seen_at AS session_last_seen_at, sessions.expires_at AS session_expires_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND accounts.platform_id = ?",
-      )
-      .bind(tokenHash, now, this.platformId)
-      .first<AccountRow & { session_last_seen_at: number | null; session_expires_at: number }>();
+    const row = await withD1Retry(() =>
+      this.db
+        .prepare(
+          "SELECT accounts.*, sessions.last_seen_at AS session_last_seen_at, sessions.expires_at AS session_expires_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND accounts.platform_id = ?",
+        )
+        .bind(tokenHash, now, this.platformId)
+        .first<AccountRow & { session_last_seen_at: number | null; session_expires_at: number }>(),
+    );
     if (!row) return null;
     const cookieStale = row.session_expires_at <= now + SESSION_MS - COOKIE_REFRESH_MS;
     const touchDue = !row.session_last_seen_at || now - row.session_last_seen_at >= SESSION_TOUCH_MS;
+    const shouldRefreshCookies = refreshCookie && (cookieStale || !!match?.embeddedMismatch);
     if (refreshCookie && (touchDue || cookieStale)) {
-      await this.db
-        .prepare("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?")
-        .bind(now, now + SESSION_MS, tokenHash)
-        .run();
-      if (cookieStale) this.refreshedToken = token;
+      await withD1Retry(() =>
+        this.db
+          .prepare("UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE token_hash = ?")
+          .bind(now, now + SESSION_MS, tokenHash)
+          .run(),
+      );
     } else if (touchDue) {
-      await this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?").bind(now, tokenHash).run();
+      await withD1Retry(() =>
+        this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?").bind(now, tokenHash).run(),
+      );
     }
+    if (shouldRefreshCookies) this.refreshedToken = token;
     return profile(row);
   }
   async require(request: Request, options: { refreshCookie?: boolean } = {}) {
@@ -175,34 +191,45 @@ export class AccountService {
     return (await hash(`sid:${tokenHash}`)).slice(0, 16);
   }
   private async newSession(accountId: string, request?: Request) {
-    const token = random(); const now = Date.now();
-    const tokenHash = await hash(token);
-    const id = await this.sessionIdFor(tokenHash);
+    const now = Date.now();
     const userAgent = (request?.headers.get("User-Agent") ?? "").slice(0, 200);
-    await this.db.batch([
-      this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
-      this.db.prepare("INSERT INTO sessions (token_hash,id,account_id,user_agent,last_seen_at,expires_at,created_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(tokenHash, id, accountId, userAgent, now, now + SESSION_MS, now),
-    ]);
+    const token = await withD1Retry(async () => {
+      const candidate = random();
+      const tokenHash = await hash(candidate);
+      const id = await this.sessionIdFor(tokenHash);
+      await this.db
+        .prepare("INSERT INTO sessions (token_hash,id,account_id,user_agent,last_seen_at,expires_at,created_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(tokenHash, id, accountId, userAgent, now, now + SESSION_MS, now)
+        .run();
+      return candidate;
+    });
+    // Prune expired sessions as best-effort housekeeping so a cleanup lock never blocks sign-in.
+    await this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now).run().catch(() => {});
     return token;
   }
   /** Неудачные попытки за последние 15 минут; удачная попытка счётчик сбрасывает. */
   private async attempts() {
-    const row = await this.db.prepare("SELECT attempts, window_start FROM auth_limits WHERE platform_id = ?")
-      .bind(this.platformId).first<{ attempts: number; window_start: number }>();
+    const row = await withD1Retry(() =>
+      this.db.prepare("SELECT attempts, window_start FROM auth_limits WHERE platform_id = ?")
+        .bind(this.platformId).first<{ attempts: number; window_start: number }>(),
+    );
     if (!row) return 0;
     return row.window_start < Date.now() - 900000 ? 0 : row.attempts;
   }
   private async noteFailure() {
     const now = Date.now();
-    await this.db.batch([
-      this.db.prepare("DELETE FROM auth_limits WHERE window_start < ?").bind(now - 86_400_000),
-      this.db.prepare("INSERT INTO auth_limits (platform_id,attempts,window_start) VALUES (?,1,?) ON CONFLICT(platform_id) DO UPDATE SET attempts = CASE WHEN auth_limits.window_start < ? THEN 1 ELSE auth_limits.attempts + 1 END, window_start = CASE WHEN auth_limits.window_start < ? THEN excluded.window_start ELSE auth_limits.window_start END")
-        .bind(this.platformId, now, now - 900000, now - 900000),
-    ]);
+    await withD1Retry(() =>
+      this.db.batch([
+        this.db.prepare("DELETE FROM auth_limits WHERE window_start < ?").bind(now - 86_400_000),
+        this.db.prepare("INSERT INTO auth_limits (platform_id,attempts,window_start) VALUES (?,1,?) ON CONFLICT(platform_id) DO UPDATE SET attempts = CASE WHEN auth_limits.window_start < ? THEN 1 ELSE auth_limits.attempts + 1 END, window_start = CASE WHEN auth_limits.window_start < ? THEN excluded.window_start ELSE auth_limits.window_start END")
+          .bind(this.platformId, now, now - 900000, now - 900000),
+      ]),
+    );
   }
   private async clearFailures() {
-    await this.db.prepare("DELETE FROM auth_limits WHERE platform_id = ?").bind(this.platformId).run();
+    await withD1Retry(() =>
+      this.db.prepare("DELETE FROM auth_limits WHERE platform_id = ?").bind(this.platformId).run(),
+    );
   }
   /**
    * Проверка перед сверкой пароля. Считаются только отказы: успешный вход
@@ -213,7 +240,9 @@ export class AccountService {
       throw new AuthError("Слишком много попыток. Попробуй через 15 минут.", 429);
   }
   private async emailTaken(address: string) {
-    return !!(await this.db.prepare("SELECT 1 AS taken FROM accounts WHERE email = ?").bind(address).first());
+    return !!(await withD1Retry(() =>
+      this.db.prepare("SELECT 1 AS taken FROM accounts WHERE email = ?").bind(address).first(),
+    ));
   }
   async deleteAccount(request: Request, rawBody?: string): Promise<Response> {
     const current = await this.require(request);

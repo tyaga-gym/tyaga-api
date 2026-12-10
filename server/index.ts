@@ -91,7 +91,9 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
       return json({ error: "Некорректный JSON" }, 400);
     console.error(
       "Workout storage request failed",
-      error instanceof Error ? error.message : "unknown",
+      request.method,
+      url.pathname,
+      error instanceof Error ? `${error.name}: ${error.message}` : "unknown",
     );
     return json(
       {
