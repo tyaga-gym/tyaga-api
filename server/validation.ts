@@ -1,3 +1,4 @@
+import { LaidV2Log } from "../src/domain/LaidV2Log";
 import { ExecutionProfile } from "../src/domain/ExecutionProfile";
 import { MachineRegistry } from "../src/domain/MachineRegistry";
 import type { MachineInstance, RoutineOccurrenceOverride, RoutinePeriodization, SetEntry } from "../src/lib/types";
@@ -213,6 +214,8 @@ export function validWorkout(
           : {}),
       };
       if (s.execution !== undefined) set.execution = validExecution(s.execution);
+      const laidV2 = LaidV2Log.normalize(s.laidV2);
+      if (laidV2) set.laidV2 = laidV2;
       if (s.kind !== undefined) {
         if (!["normal", "warmup", "dropset", "myorep"].includes(String(s.kind))) throw new InputError("Неизвестный тип подхода");
         set.kind = s.kind as SetEntry["kind"];
@@ -381,7 +384,7 @@ export function validRoutine(
     ...(overrides.length ? { occurrenceOverrides: overrides } : {}),
     exercises: exercises.map((e) => ({
       ...e,
-      sets: e.sets.map((s) => ({ ...s, done: false })),
+      sets: e.sets.map(({ laidV2: _laidV2, ...s }) => ({ ...s, done: false })),
     })),
     restSeconds: num(v.restSeconds, 15, 600, true),
     progression: v.progression as Routine["progression"],
