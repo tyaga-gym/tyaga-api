@@ -432,6 +432,8 @@ test("settings validate targets, rest seconds, revision and IANA time zone", () 
 test("rest deadline survives reload while the active workout clock does not include eight closed hours", () => {
   const d = newDraft(sample(), false, 1000);
   d.restUntil = 100000;
+  // A pre-idle-clock draft has only a heartbeat, no timestamp for the last actual edit.
+  delete d.activity;
   d.clock.elapsedMs = 300000;
   const restored = parseDraft(JSON.stringify(d))!;
   assert.equal(restored.restUntil, 100000);
@@ -441,14 +443,16 @@ test("rest deadline survives reload while the active workout clock does not incl
   assert.equal(delayed.clock.runningSince, null);
   assert.ok(delayed.clock.elapsedMs <= 360000);
 });
-test("active workout clock keeps counting accurately across background pauses up to 2 hours", () => {
+test("active workout clock counts short breaks but not a forgotten open session", () => {
   const d = newDraft(sample(), false, 1000);
   // 15 minutes later (e.g. phone screen locked between sets): full 15 min counted, clock keeps running.
   const after15m = checkpointDraft(d, 1000 + 15 * 60_000);
   assert.equal(after15m.clock.elapsedMs, 15 * 60_000);
   assert.equal(after15m.clock.runningSince, 1000 + 15 * 60_000);
-  // Another 40 minutes later: 55 min total without freezing at 1 minute.
-  assert.equal(elapsedMs(after15m, 1000 + 55 * 60_000), 55 * 60_000);
+  // A passive checkpoint does not reset inactivity. The athlete can correct the suggested duration.
+  assert.equal(elapsedMs(after15m, 1000 + 29 * 60_000), 29 * 60_000);
+  assert.equal(checkpointDraft(after15m, 1000 + 55 * 60_000).idleReview, true);
+  assert.equal(elapsedMs(after15m, 1000 + 55 * 60_000), 0);
 });
 test("legacy drafts restore paused without assuming wall-clock duration; corrupt drafts are ignored", () => {
   const restored = parseDraft(
