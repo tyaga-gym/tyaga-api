@@ -66,6 +66,56 @@ test("real friends: mutual consent, private summaries, expiring presence, idempo
     const alice = await read("alice"),
       bob = await read("bob"),
       outsider = await read("outsider");
+    const link = `/api/profiles/${bob.me.id}`;
+    const profile = `/api/friends/athletes/${bob.me.id}/workouts?profile=1`;
+    const privacy = "/api/friends/privacy";
+    const defaults = {
+      publicLink: true,
+      acceptRequests: true,
+      shareHistory: true,
+      sharePresence: true,
+      shareFocus: true,
+    };
+    const guest = await call("anonymous", link);
+    assert.equal(guest.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await guest.json(), {
+      id: bob.me.id,
+      displayName: "bob",
+      canRequest: true,
+    });
+    assert.equal((await call("anonymous", profile)).status, 401);
+    assert.equal((await call("anonymous", privacy)).status, 401);
+    assert.deepEqual(await (await call("bob", privacy)).json(), defaults);
+    assert.equal(
+      (await call("bob", privacy, "PUT", { publicLink: false })).status,
+      400,
+    );
+    const sendLink = () =>
+      call("alice", "/api/friends/requests", "POST", { profileId: bob.me.id });
+    await call("bob", privacy, "PUT", { ...defaults, publicLink: false });
+    assert.equal((await call("anonymous", link)).status, 404);
+    assert.equal((await call("alice", profile)).status, 404);
+    assert.equal((await sendLink()).status, 404);
+    await call("bob", privacy, "PUT", { ...defaults, acceptRequests: false });
+    assert.equal((await sendLink()).status, 404);
+    assert.equal(
+      (
+        await call("alice", "/api/friends/requests", "POST", {
+          code: bob.me.inviteCode,
+        })
+      ).status,
+      404,
+    );
+    await call("bob", privacy, "PUT", defaults);
+    assert.equal((await sendLink()).status, 200);
+    assert.equal((await read("bob")).requests[0].direction, "incoming");
+    const pendingCard = (await (await call("alice", profile)).json()) as {
+      relationship: string;
+      workouts: unknown[];
+    };
+    assert.equal(pendingCard.relationship, "outgoing");
+    assert.deepEqual(pendingCard.workouts, []);
+    await call("alice", `/api/friends/connections/${bob.me.id}`, "DELETE", {});
     assert.deepEqual(alice.friends, []);
     assert.deepEqual(alice.feed, []);
     assert.match(alice.me.inviteCode, /^[A-F0-9]{12}$/);
@@ -182,6 +232,65 @@ test("real friends: mutual consent, private summaries, expiring presence, idempo
     assert.equal(connected.friends[0].weekWorkouts, 1);
     assert.equal(connected.feed[0].setsCount, 1);
     assert.equal(connected.feed[0].volumeKg, 480);
+    const livePath = "/api/friends?presence=1";
+    assert.deepEqual(
+      (
+        (await (await call("outsider", livePath)).json()) as {
+          friends: unknown[];
+        }
+      ).friends,
+      [],
+    );
+    const details = `/api/friends/workouts/${w.id}`;
+    await call("bob", privacy, "PUT", {
+      ...defaults,
+      publicLink: false,
+      shareHistory: false,
+      shareFocus: false,
+    });
+    const friendCard = (await (await call("alice", profile)).json()) as {
+      publicLink: boolean;
+      relationship: string;
+    };
+    assert.equal(friendCard.publicLink, false);
+    assert.equal(friendCard.relationship, "friends");
+    assert.equal((await call("anonymous", link)).status, 404);
+    const hidden = await read("alice");
+    assert.equal(hidden.friends[0].historyHidden, true);
+    assert.equal(hidden.friends[0].weekWorkouts, 0);
+    assert.deepEqual(hidden.feed, []);
+    const live = (await (await call("alice", livePath)).json()) as {
+      friends: { id: string; focus: string; gym: string }[];
+    };
+    assert.equal(live.friends[0].id, bob.me.id);
+    assert.equal(live.friends[0].focus, "");
+    assert.equal(live.friends[0].gym, "");
+    assert.equal((await call("alice", details)).status, 404);
+    assert.equal((await call("alice", profile.split("?")[0])).status, 404);
+    assert.equal(
+      (
+        await call("alice", `/api/friends/kudos/${w.id}`, "PUT", {
+          given: true,
+        })
+      ).status,
+      404,
+    );
+    assert.doesNotMatch(
+      await (await call("alice", profile)).text(),
+      /День спины|Другой зал|Спина/,
+    );
+    await call("bob", privacy, "PUT", { ...defaults, sharePresence: false });
+    await call("bob", "/api/friends/status", "PUT", {
+      inGym: true,
+      focus: "Жим",
+    });
+    assert.equal((await read("alice")).friends[0].activeUntil, 0);
+    assert.doesNotMatch(
+      await (await call("alice", livePath)).text(),
+      /bob|Жим/,
+    );
+    assert.equal((await call("alice", details)).status, 200);
+    await call("bob", privacy, "PUT", defaults);
     const serialized = JSON.stringify(connected);
     for (const secret of [
       "private notes",

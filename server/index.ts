@@ -75,6 +75,8 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
   }
   const readJson = () => readBody(request, preReadBody);
   try {
+    const card = url.pathname.match(/^\/api\/profiles\/([a-f0-9-]{36})$/i);
+    if (card && request.method === "GET") return json(await FriendsRepository.publicCard(env.DB, card[1]));
     const accounts = new AccountService(env.DB, userId, env.onSessionToken);
     const authResponse = await accounts.handle(request, preReadBody);
     if (authResponse) return authResponse;
@@ -221,6 +223,11 @@ async function handleAuthorizedApi(
     if (url.pathname === "/api/friends" || url.pathname.startsWith("/api/friends/")) {
       const friends = new FriendsRepository(env.DB, activeAccount);
       const path = url.pathname;
+      if (path === "/api/friends/privacy") {
+        if (request.method === "GET") return json(await friends.privacy());
+        if (request.method === "PUT") return json(await friends.privacy(object(await readJson())));
+      }
+      if (path === "/api/friends" && request.method === "GET" && url.searchParams.has("presence")) return json(await friends.live());
       const meetups=new MeetupRepository(env.DB,activeAccount);
       const sharedPrograms = new SharedProgramRepository(env.DB, activeAccount);
       if(path === "/api/friends" && request.method === "GET") return json({...await friends.read(),meetups:await meetups.read(),sharedPrograms:await sharedPrograms.read()});
@@ -242,7 +249,8 @@ async function handleAuthorizedApi(
       if(path.startsWith("/api/friends/meetups/") && request.method === "PUT") { await meetups.act(str(decodeURIComponent(path.slice("/api/friends/meetups/".length)),80,1),await readJson());return json({ok:true}); }
       if(path === "/api/friends/goal" && request.method === "PUT") {await friends.goal(object(await readJson()).target);return json({ok:true});}
       if (path === "/api/friends/requests" && request.method === "POST") {
-        await friends.request(object(await readJson()).code);
+        const input = object(await readJson());
+        await friends.request(input.code, input.profileId);
         return json({ ok: true });
       }
       if (path === "/api/friends/status" && request.method === "PUT") {
@@ -252,7 +260,7 @@ async function handleAuthorizedApi(
       const athleteWorkoutsMatch = path.match(/^\/api\/friends\/athletes\/([^/]+)\/workouts$/);
       if (athleteWorkoutsMatch && request.method === "GET") {
         const athleteId = str(decodeURIComponent(athleteWorkoutsMatch[1]), 80, 1);
-        return json(await friends.athleteWorkouts(athleteId));
+        return json(url.searchParams.has("profile") ? await friends.linkedProfile(athleteId) : await friends.athleteWorkouts(athleteId));
       }
       const workoutDetailMatch = path.match(/^\/api\/friends\/workouts\/([^/]+)$/);
       if (workoutDetailMatch && request.method === "GET") {

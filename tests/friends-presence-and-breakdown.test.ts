@@ -27,6 +27,9 @@ test("FriendsService.isOnline and liveFocusLabel handle workout activity cleanly
 
   w.name = "Приватное название незавершённой тренировки";
   assert.equal(FriendsService.liveFocusLabel(w), "Тренировка · 2/5 подх.");
+  w.exercises[0].displayNameSnapshot = "Личное название";
+  assert.match(FriendsService.liveMovement(w), /Жим.*2\/5 подх/);
+  assert.doesNotMatch(FriendsService.liveMovement(w), /Личное/);
   assert.equal(FriendsService.liveFocusLabel({ ...w, exercises: [] }), "Тренируется сейчас");
 });
 

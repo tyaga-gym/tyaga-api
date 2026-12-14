@@ -62,9 +62,10 @@ export class MeetupRepository {
       const rows = await this.db
         .prepare(
           `SELECT p.*,a.display_name,w.payload FROM meetup_participants p JOIN accounts a ON a.id=p.account_id LEFT JOIN workouts w ON w.id=p.workout_id AND w.owner_id=a.platform_id
+          AND (a.id=? OR COALESCE((SELECT share_history FROM social_profiles WHERE account_id=a.id),1)=1)
     WHERE p.meetup_id=? AND (p.account_id=? OR (p.account_id=? OR EXISTS(SELECT 1 FROM friendships f WHERE f.status='accepted' AND ((f.low_id=? AND f.high_id=p.account_id) OR(f.high_id=? AND f.low_id=p.account_id))))) ORDER BY p.account_id`,
         )
-        .bind(id, this.account.id, m.host_id, m.host_id, m.host_id)
+        .bind(this.account.id, id, this.account.id, m.host_id, m.host_id, m.host_id)
         .all<{
           account_id: string;
           response: MeetupParticipant["response"];

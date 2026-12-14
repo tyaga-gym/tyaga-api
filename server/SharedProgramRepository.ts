@@ -24,7 +24,7 @@ type MemberRow = {
   display_name: string;
   role: string;
   adopted_at: string | null;
-  week_workouts: number;
+  week_workouts: number | null;
 };
 
 const VALID_KINDS = new Set<SharedProgramKind>(["laid_dup", "template", "routine", "custom"]);
@@ -102,14 +102,15 @@ export class SharedProgramRepository {
       .prepare(
         `SELECT m.program_id, m.account_id, COALESCE(a.display_name, 'Атлет') AS display_name,
                 m.role, m.adopted_at,
-                (SELECT COUNT(*) FROM workouts w
+                CASE WHEN a.id=? OR COALESCE((SELECT share_history FROM social_profiles WHERE account_id=a.id),1)=1
+                THEN (SELECT COUNT(*) FROM workouts w
                  WHERE w.owner_id = a.platform_id
-                   AND w.date >= ? AND w.date <= ?) AS week_workouts
+                   AND w.date >= ? AND w.date <= ?) END AS week_workouts
          FROM shared_program_members m
          LEFT JOIN accounts a ON a.id = m.account_id
          WHERE m.program_id IN (${placeholders})`,
       )
-      .bind(start, today, ...ids)
+      .bind(id, start, today, ...ids)
       .all<MemberRow>();
 
     const byProgram = new Map<string, SharedProgramMember[]>();
@@ -120,7 +121,7 @@ export class SharedProgramRepository {
         displayName: row.display_name,
         role: row.role === "owner" ? "owner" : "member",
         adopted: !!row.adopted_at,
-        weekWorkouts: Number(row.week_workouts ?? 0),
+        weekWorkouts: row.week_workouts,
       });
       byProgram.set(row.program_id, list);
     }

@@ -6,12 +6,30 @@ import {
   type FriendWorkout,
   type FriendWorkoutBreakdown,
   type FriendsData,
+  type ProfileCard,
+  type ProfilePrivacy,
+  type LiveFriends,
 } from "../src/domain/FriendsService";
 import type { Workout } from "../src/lib/types";
 import { AuthError } from "./AccountService";
 import { InputError, str, num } from "./validation";
 
-type SocialRow = {
+type PrivacyRow = {
+  public_link: number;
+  accept_requests: number;
+  share_history: number;
+  share_presence: number;
+  share_focus: number;
+};
+const readPrivacy = (row: PrivacyRow): ProfilePrivacy => ({
+  publicLink: row.public_link === 1,
+  acceptRequests: row.accept_requests === 1,
+  shareHistory: row.share_history === 1,
+  sharePresence: row.share_presence === 1,
+  shareFocus: row.share_focus === 1,
+});
+
+type SocialRow = PrivacyRow & {
   invite_code: string;
   gym: string;
   focus: string;
@@ -25,7 +43,7 @@ type ConnectionRow = Omit<SocialRow, "invite_code"> & {
   status: string;
   week_workouts: number;
 };
-const connected = `EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'accepted'
+const connected = `COALESCE((SELECT share_history FROM social_profiles WHERE account_id=a.id),1)=1 AND EXISTS (SELECT 1 FROM friendships f WHERE f.status = 'accepted'
   AND ((f.low_id = ? AND f.high_id = a.id) OR (f.high_id = ? AND f.low_id = a.id)))`;
 
 export class FriendsRepository {
@@ -52,6 +70,122 @@ export class FriendsRepository {
       .first<SocialRow>())!;
   }
 
+  /** UUID link, not an invitation: never return journal data or login details to guests. */
+  static async publicCard(db: D1Database, id: string): Promise<ProfileCard> {
+    const row = await db
+      .prepare(
+        `SELECT a.id, a.display_name, COALESCE(p.accept_requests, 1) AS enabled
+      FROM accounts a LEFT JOIN social_profiles p ON a.id=p.account_id
+      WHERE a.id=? AND COALESCE(p.public_link,1)=1`,
+      )
+      .bind(id)
+      .first<{ id: string; display_name: string; enabled: number }>();
+    if (!row) throw new AuthError("Профиль закрыт или ссылка устарела", 404);
+    return {
+      id: row.id,
+      displayName: row.display_name,
+      canRequest: row.enabled === 1,
+    };
+  }
+
+  async privacy(value?: Record<string, unknown>): Promise<ProfilePrivacy> {
+    if (!value) return readPrivacy(await this.profile());
+    const keys = [
+      "publicLink",
+      "acceptRequests",
+      "shareHistory",
+      "sharePresence",
+      "shareFocus",
+    ] as const;
+    if (keys.some((key) => typeof value[key] !== "boolean"))
+      throw new InputError("Проверь настройки конфиденциальности");
+    await this.profile();
+    const row = await this.db
+      .prepare(
+        `UPDATE social_profiles SET public_link=?, accept_requests=?,
+      share_history=?, share_presence=?, share_focus=?,
+      gym=CASE WHEN ?=1 THEN gym ELSE '' END, focus=CASE WHEN ?=1 THEN focus ELSE '' END,
+      active_until=CASE WHEN ?=1 THEN active_until ELSE 0 END WHERE account_id=? RETURNING *`,
+      )
+      .bind(
+        ...keys.map((k) => Number(value[k])),
+        Number(value.sharePresence && value.shareFocus),
+        Number(value.sharePresence && value.shareFocus),
+        Number(value.sharePresence),
+        this.account.id,
+      )
+      .first<SocialRow>();
+    if (!row) throw new AuthError("Профиль недоступен", 404);
+    return readPrivacy(row);
+  }
+
+  async live(now = Date.now()): Promise<LiveFriends> {
+    const id = this.account.id;
+    const rows = await this.db
+      .prepare(
+        `SELECT a.id,a.display_name AS displayName,p.active_until AS activeUntil,
+      CASE WHEN p.share_focus=1 THEN p.focus ELSE '' END AS focus,
+      CASE WHEN p.share_focus=1 THEN p.gym ELSE '' END AS gym
+      FROM friendships f JOIN accounts a ON a.id=CASE WHEN f.low_id=? THEN f.high_id ELSE f.low_id END
+      JOIN social_profiles p ON p.account_id=a.id WHERE (f.low_id=? OR f.high_id=?) AND f.status='accepted'
+      AND p.share_presence=1 AND p.active_until>? ORDER BY p.active_until DESC,a.id`,
+      )
+      .bind(id, id, id, now)
+      .all<LiveFriends["friends"][number]>();
+    return { serverTime: now, friends: rows.results };
+  }
+
+  /** A non-friend may see the same card as a guest, never the history endpoint. */
+  async linkedProfile(otherId: string): Promise<FriendAthleteWorkouts> {
+    const id = this.account.id;
+    const [low, high] = [id, otherId].sort();
+    const row = await this.db
+      .prepare(
+        `SELECT a.id,a.display_name,f.status,f.sender_id,
+      COALESCE(p.public_link,1) AS public_link, COALESCE(p.accept_requests,1) AS enabled,COALESCE(p.share_history,1) AS history,
+      p.share_focus,p.share_presence,p.active_until,p.focus,p.gym FROM accounts a
+      LEFT JOIN social_profiles p ON p.account_id=a.id
+      LEFT JOIN friendships f ON f.low_id=? AND f.high_id=?
+      WHERE a.id=? AND (a.id=? OR f.status IS NOT NULL OR COALESCE(p.public_link,1)=1)`,
+      )
+      .bind(low, high, otherId, id)
+      .first<ConnectionRow & { enabled: number; history: number }>();
+    if (!row) throw new AuthError("Профиль недоступен", 404);
+    const accepted = row.status === "accepted";
+    if (id === otherId || (accepted && row.history === 1)) {
+      return {
+        ...(await this.athleteWorkouts(otherId)),
+        publicLink: row.public_link === 1,
+        relationship: "friends",
+      };
+    }
+    const serverTime = Date.now();
+    const live =
+      accepted && row.share_presence === 1 && row.active_until > serverTime;
+    return {
+      serverTime,
+      publicLink: row.public_link === 1,
+      relationship: accepted
+        ? "friends"
+        : row.status === "pending"
+          ? row.sender_id === id
+            ? "outgoing"
+            : "incoming"
+          : "none",
+      canRequest: !row.status && row.enabled === 1,
+      athlete: {
+        id: row.id,
+        displayName: row.display_name,
+        historyHidden: true,
+        weekWorkouts: 0,
+        activeUntil: live ? row.active_until : 0,
+        gym: live && row.share_focus === 1 ? row.gym : "",
+        focus: live && row.share_focus === 1 ? row.focus : "",
+      },
+      workouts: [],
+    };
+  }
+
   /** Returns consented summaries only; selects team owners before indexed journal lookups. */
   async read(now = new Date()): Promise<FriendsData> {
     const id = this.account.id;
@@ -62,7 +196,7 @@ export class FriendsRepository {
     );
     const connections = await this.db
       .prepare(
-        `SELECT a.id, a.display_name, f.sender_id, f.status,
+        `SELECT a.id, a.display_name, f.sender_id, f.status, p.share_presence, p.share_focus, COALESCE(p.share_history,1) AS share_history,
       COALESCE(p.weekly_target,3) AS weekly_target, COALESCE(p.gym, '') AS gym, COALESCE(p.focus, '') AS focus, COALESCE(p.active_until, 0) AS active_until,
       (SELECT COUNT(*) FROM workouts w WHERE w.owner_id = a.platform_id AND w.date >= ? AND w.date <= ?) AS week_workouts
       FROM friendships f JOIN accounts a ON a.id = CASE WHEN f.low_id = ? THEN f.high_id ELSE f.low_id END
@@ -92,10 +226,11 @@ export class FriendsRepository {
       FROM accounts a CROSS JOIN workouts w ON w.owner_id = a.platform_id
       WHERE a.id IN (SELECT ? UNION SELECT CASE WHEN f.low_id = ? THEN f.high_id ELSE f.low_id END
         FROM friendships f WHERE f.status = 'accepted' AND (f.low_id = ? OR f.high_id = ?))
+        AND (a.id=? OR COALESCE((SELECT share_history FROM social_profiles WHERE account_id=a.id),1)=1)
         AND w.date >= ? AND w.date <= ?
       ORDER BY w.date DESC, w.updated_at DESC, w.id LIMIT 60`,
       )
-      .bind(id, id, id, id, id, feedStart, today)
+      .bind(id, id, id, id, id, id, feedStart, today)
       .all<{
         id: string;
         payload: string;
@@ -107,11 +242,22 @@ export class FriendsRepository {
     const athlete = (row: ConnectionRow): Athlete => ({
       id: row.id,
       displayName: row.display_name,
-      gym: row.gym,
-      focus: row.focus,
-      activeUntil: row.active_until,
-      weekWorkouts: row.week_workouts,
-      weeklyTarget: row.weekly_target,
+      gym:
+        row.share_presence &&
+        row.share_focus &&
+        row.active_until > now.getTime()
+          ? row.gym
+          : "",
+      focus:
+        row.share_presence &&
+        row.share_focus &&
+        row.active_until > now.getTime()
+          ? row.focus
+          : "",
+      activeUntil: row.share_presence ? row.active_until : 0,
+      ...(row.share_history
+        ? { weekWorkouts: row.week_workouts, weeklyTarget: row.weekly_target }
+        : { historyHidden: true, weekWorkouts: 0 }),
     });
     return {
       me: {
@@ -163,8 +309,11 @@ export class FriendsRepository {
   }
 
   /** Creates a pending invitation without auto-accepting reverse requests; limits guessing. */
-  async request(value: unknown) {
-    const code = FriendsService.inviteCode(str(value, 200, 1));
+  async request(value: unknown, profileId?: unknown) {
+    const viaLink = profileId !== undefined;
+    const code = viaLink
+      ? str(profileId, 80, 1)
+      : FriendsService.inviteCode(str(value, 200, 1));
     if (!code)
       throw new InputError("Введи код из 12 символов или ссылку приглашения");
     const now = Date.now();
@@ -182,16 +331,25 @@ export class FriendsRepository {
         429,
       );
     const target = await this.db
-      .prepare("SELECT account_id FROM social_profiles WHERE invite_code = ?")
+      .prepare(
+        viaLink
+          ? `SELECT a.id AS account_id FROM accounts a LEFT JOIN social_profiles p ON p.account_id=a.id
+        WHERE a.id=? AND COALESCE(p.public_link,1)=1 AND COALESCE(p.accept_requests,1)=1`
+          : "SELECT account_id FROM social_profiles WHERE invite_code = ? AND accept_requests=1",
+      )
       .bind(code)
       .first<{ account_id: string }>();
     if (!target)
       throw new AuthError(
-        "Код не найден. Попроси друга прислать приглашение ещё раз.",
+        viaLink
+          ? "Профиль закрыт или заявки отключены."
+          : "Код не найден или заявки отключены.",
         404,
       );
     if (target.account_id === this.account.id)
-      throw new InputError("Это твой код. Отправь его другу.");
+      throw new InputError(
+        viaLink ? "Это твой профиль." : "Это твой код. Отправь его другу.",
+      );
     const [low, high] = [this.account.id, target.account_id].sort();
     const count = await this.db
       .prepare(
@@ -206,9 +364,12 @@ export class FriendsRepository {
     // A reverse invitation stays pending: only the recipient explicitly accepts.
     await this.db
       .prepare(
-        "INSERT INTO friendships (low_id, high_id, sender_id, status, created_at) VALUES (?, ?, ?, 'pending', ?) ON CONFLICT(low_id, high_id) DO NOTHING",
+        `INSERT INTO friendships (low_id, high_id, sender_id, status, created_at)
+         SELECT ?, ?, ?, 'pending', ? FROM accounts a LEFT JOIN social_profiles p ON p.account_id=a.id
+         WHERE a.id=? AND COALESCE(p.accept_requests,1)=1 AND (?=0 OR COALESCE(p.public_link,1)=1)
+         ON CONFLICT(low_id, high_id) DO NOTHING`,
       )
-      .bind(low, high, this.account.id, now)
+      .bind(low, high, this.account.id, now, target.account_id, Number(viaLink))
       .run();
   }
 
@@ -261,23 +422,35 @@ export class FriendsRepository {
     const live = value.source === "workout";
     const gym = live ? "" : str(value.gym ?? "", 60);
     const focus = str(value.focus ?? "", 80);
-    const lease = live ? FriendsService.workoutPresenceMs : FriendsService.gymSessionMs;
+    const lease = live
+      ? FriendsService.workoutPresenceMs
+      : FriendsService.gymSessionMs;
     await this.profile();
     await this.db
       .prepare(
-        "UPDATE social_profiles SET gym = ?, focus = ?, active_until = ? WHERE account_id = ?",
+        `UPDATE social_profiles SET gym = CASE WHEN share_presence AND share_focus THEN ? ELSE '' END,
+          focus = CASE WHEN share_presence AND share_focus THEN ? ELSE '' END,
+          active_until = CASE WHEN share_presence THEN ? ELSE 0 END WHERE account_id = ?`,
       )
-      .bind(gym, value.inGym ? focus : "", value.inGym ? now + lease : 0, this.account.id)
+      .bind(
+        gym,
+        value.inGym ? focus : "",
+        value.inGym ? now + lease : 0,
+        this.account.id,
+      )
       .run();
   }
 
   /** Lists an accepted friend's recent workouts for detailed inspection. */
-  async athleteWorkouts(athleteId: string, now = new Date()): Promise<FriendAthleteWorkouts> {
+  async athleteWorkouts(
+    athleteId: string,
+    now = new Date(),
+  ): Promise<FriendAthleteWorkouts> {
     const id = this.account.id;
     const { start, today } = FriendsService.week(now, this.account.timeZone);
     const peer = await this.db
       .prepare(
-        `SELECT a.id, a.platform_id, a.display_name,
+        `SELECT a.id, a.platform_id, a.display_name,p.share_presence,p.share_focus,
           COALESCE(p.weekly_target, 3) AS weekly_target,
           COALESCE(p.gym, '') AS gym,
           COALESCE(p.focus, '') AS focus,
@@ -290,6 +463,8 @@ export class FriendsRepository {
       .bind(start, today, athleteId, id, id, id)
       .first<{
         id: string;
+        share_presence: number;
+        share_focus: number;
         platform_id: string;
         display_name: string;
         weekly_target: number;
@@ -298,8 +473,7 @@ export class FriendsRepository {
         active_until: number;
         week_workouts: number;
       }>();
-    if (!peer)
-      throw new AuthError("Напарник не найден.", 404);
+    if (!peer) throw new AuthError("Напарник не найден.", 404);
 
     const rows = await this.db
       .prepare(
@@ -322,9 +496,19 @@ export class FriendsRepository {
       athlete: {
         id: peer.id,
         displayName: peer.display_name,
-        gym: peer.gym,
-        focus: peer.focus,
-        activeUntil: peer.active_until,
+        gym:
+          peer.share_presence &&
+          peer.share_focus &&
+          peer.active_until > now.getTime()
+            ? peer.gym
+            : "",
+        focus:
+          peer.share_presence &&
+          peer.share_focus &&
+          peer.active_until > now.getTime()
+            ? peer.focus
+            : "",
+        activeUntil: peer.share_presence ? peer.active_until : 0,
         weekWorkouts: peer.week_workouts,
         weeklyTarget: peer.weekly_target,
       },
