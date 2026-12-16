@@ -15,6 +15,14 @@ export const json = (data: unknown, status = 200) =>
     },
   });
 
+/** Never send storage details to the client or log potentially private JSON fragments. */
+export function storageUnavailable(error: unknown): Response {
+  console.error("Workout storage request failed", error instanceof Error ? error.name : "unknown");
+  return json({
+    error: "Не удалось обратиться к хранилищу. Форма остаётся открытой — попробуйте ещё раз.",
+  }, 503);
+}
+
 const HEX64 = /^[a-f0-9]{64}$/;
 const NON_TRANSIENT_SQL_ERROR = /UNIQUE|CONSTRAINT|FOREIGN KEY|CHECK|NOT NULL|SYNTAX|NO SUCH|READONLY|NotSupportedError/i;
 

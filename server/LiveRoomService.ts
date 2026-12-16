@@ -8,7 +8,7 @@ import {
   type LiveState,
 } from "../src/lib/liveRoom";
 import { AuthError } from "./AccountService";
-import { InputError, num, object, str } from "./validation";
+import { InputError, num, object, str, utcMilliseconds } from "./validation";
 
 const IDLE_MS = ROOM_IDLE_HOURS * 3_600_000;
 /** Предел validWorkout: 30 упражнений по 30 подходов. Строже нельзя — легальная тренировка не должна ломать комнату. */
@@ -17,7 +17,6 @@ const MAX_REST_AHEAD_MS = 3_600_000;
 const JOIN_WINDOW_MS = 15 * 60_000;
 const MAX_JOIN_FAILURES = 20;
 const PHASES: readonly LivePhase[] = ["idle", "lifting", "resting", "done"];
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const NOT_FOUND = "Комната не найдена или уже закрыта";
 const FULL = `Комната заполнена: в ней уже ${MAX_ROOM_MEMBERS} человек`;
 const NO_ROOM = "Сначала войдите в комнату";
@@ -36,8 +35,8 @@ export function validLiveState(input: unknown, now = Date.now()): LiveState {
   let restEndsAt: string | null = null;
   if (v.restEndsAt !== null) {
     const text = str(v.restEndsAt, 30, 1);
-    const at = Date.parse(text);
-    if (!ISO_TIME.test(text) || !Number.isFinite(at) || at > now + MAX_REST_AHEAD_MS)
+    const at = utcMilliseconds(text, "Проверь время отдыха");
+    if (at > now + MAX_REST_AHEAD_MS)
       throw new InputError("Проверь время отдыха");
     restEndsAt = new Date(at).toISOString();
   }

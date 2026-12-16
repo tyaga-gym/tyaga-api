@@ -1,4 +1,4 @@
-import { InputError, object, str, num } from "./validation";
+import { InputError, object, str, num, parseRequestJson } from "./validation";
 import { extractSessionToken, readTextLimited, withD1Retry } from "./http";
 import type { AccountProfile, SessionDevice } from "../src/lib/account";
 
@@ -248,7 +248,7 @@ export class AccountService {
     const current = await this.require(request);
     const raw = rawBody ?? await readTextLimited(request, 12_000);
     if (new TextEncoder().encode(raw).byteLength > 12_000) throw new InputError("Слишком большой запрос");
-    const v = object(JSON.parse(raw || "{}"));
+    const v = object(parseRequestJson(raw || "{}"));
     await this.guard();
     const row = (await this.account())!;
     if (!(await verifyPassword(password(v.currentPassword), row.salt, row.password_hash)).ok) {
@@ -366,7 +366,7 @@ export class AccountService {
     }
     const raw = rawBody ?? await readTextLimited(request, 12_000);
     if (new TextEncoder().encode(raw).byteLength > 12_000) throw new InputError("Слишком большой запрос");
-    const v = object(JSON.parse(raw || "{}"));
+    const v = object(parseRequestJson(raw || "{}"));
     if (["/api/auth/register", "/api/auth/login", "/api/auth/recover"].includes(path) && request.method === "POST") {
       await this.guard();
       const address = email(v.email), secret = password(v.password), row = await this.account();

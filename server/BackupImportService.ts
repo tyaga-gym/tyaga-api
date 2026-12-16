@@ -28,7 +28,7 @@ export class BackupImportService {
       const repository = new MachineRepository(this.db, this.owner);
       const existing = await repository.definitions();
       const incoming = v.items.map(validMachine);
-      for (const machine of incoming) await repository.validateModel(machine);
+      await repository.validateImportModels(incoming);
       const pending = incoming.filter((m) => !existing.has(m.id));
       if (pending.length) await this.db.batch(pending.flatMap((m) => repository.statements(m, true)));
       created = pending.length; skipped = incoming.length - created;

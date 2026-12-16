@@ -68,6 +68,29 @@ export class MachineRepository {
               ),
     ];
   }
+  /** Stations can share a model. Its definition must agree across the whole import. */
+  async validateImportModels(machines: Iterable<MachineInstance>, runId?: string) {
+    const models = new Map<string, string>();
+    const check = (id: string, payload: string) => {
+      if (models.has(id) && models.get(id) !== payload)
+        throw new InputError("В копии разные описания одной модели тренажёра.");
+    };
+    for (const machine of machines) {
+      const id = machine.model.id;
+      const payload = JSON.stringify(machine.model);
+      check(id, payload);
+      if (models.has(id)) continue;
+      await this.validateModel(machine);
+      models.set(id, payload);
+    }
+    if (runId && models.size) {
+      const staged = await this.db.prepare(
+        "SELECT id,payload FROM workout_import_dependencies WHERE owner_id=? AND run_id=? AND kind='machine_model'",
+      ).bind(this.owner, runId).all<{ id: string; payload: string }>();
+      for (const row of staged.results) check(row.id, row.payload);
+    }
+    return models;
+  }
   async validateModel(machine: MachineInstance) {
     const existing = await this.db
       .prepare("SELECT payload FROM machine_models WHERE owner_id=? AND id=?")

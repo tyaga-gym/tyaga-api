@@ -18,6 +18,30 @@ import {
   type RoutineCycle,
 } from "../src/lib/model";
 export class InputError extends Error {}
+
+/** Only invalid request JSON is a client error; stored JSON is handled separately. */
+export function parseRequestJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new InputError("Некорректный JSON");
+    throw error;
+  }
+}
+
+export function isChoice<const T extends string>(value: unknown, choices: readonly T[]): value is T {
+  return typeof value === "string" && choices.includes(value as T);
+}
+
+/** Date.parse silently rolls e.g. February 30 and 24:00 into another day. */
+export function utcMilliseconds(text: string, message: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(text))
+    throw new InputError(message);
+  const ms = Date.parse(text);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== text.slice(0, 19))
+    throw new InputError(message);
+  return ms;
+}
 export const object = (v: unknown): Record<string, unknown> => {
   if (!v || typeof v !== "object" || Array.isArray(v))
     throw new InputError("Некорректные данные");
@@ -171,10 +195,9 @@ export function validWorkout(
       metadata.repMax = num(e.repMax, repMin, 200, true);
     }
     if (exercise.recording.laterality === "unilateral") {
-      if (!["both", "left", "right"].includes(String(e.performedSides)))
+      if (!isChoice(e.performedSides, ["both", "left", "right"]))
         throw new InputError("Укажи выполненные стороны");
-      metadata.performedSides =
-        e.performedSides as WorkoutExercise["performedSides"];
+      metadata.performedSides = e.performedSides;
     } else if (e.performedSides !== undefined)
       throw new InputError("Стороны не поддерживаются этим вариантом");
     if (e.bodyMassKg !== undefined) {
@@ -217,13 +240,13 @@ export function validWorkout(
       const laidV2 = LaidV2Log.normalize(s.laidV2);
       if (laidV2) set.laidV2 = laidV2;
       if (s.kind !== undefined) {
-        if (!["normal", "warmup", "dropset", "myorep"].includes(String(s.kind))) throw new InputError("Неизвестный тип подхода");
-        set.kind = s.kind as SetEntry["kind"];
+        if (!isChoice(s.kind, ["normal", "warmup", "dropset", "myorep"])) throw new InputError("Неизвестный тип подхода");
+        set.kind = s.kind;
         if ((set.kind === "warmup") !== set.warmup) throw new InputError("Тип подхода не совпадает с отметкой разминки");
       }
       if (s.performedSides !== undefined) {
-        if (exercise.recording.laterality !== "unilateral" || !["both", "left", "right"].includes(String(s.performedSides))) throw new InputError("Проверь стороны подхода");
-        set.performedSides = s.performedSides as SetEntry["performedSides"];
+        if (exercise.recording.laterality !== "unilateral" || !isChoice(s.performedSides, ["both", "left", "right"])) throw new InputError("Проверь стороны подхода");
+        set.performedSides = s.performedSides;
       }
       if (
         ["bodyweight", "assisted_bodyweight"].includes(
@@ -261,10 +284,10 @@ export function validWorkout(
     const h = object(w.wearable);
     if (
       h.provider !== "apple-health" ||
-      ![
+      !isChoice(h.activityType, [
         "HKWorkoutActivityTypeTraditionalStrengthTraining",
         "HKWorkoutActivityTypeFunctionalStrengthTraining",
-      ].includes(String(h.activityType))
+      ])
     )
       throw new InputError("Нужна силовая тренировка из Apple Health");
     const startedAt = str(h.startedAt, 40, 1),
@@ -286,9 +309,7 @@ export function validWorkout(
     const wearable: NonNullable<Workout["wearable"]> = {
       provider: "apple-health",
       sourceName: str(h.sourceName, 120, 1),
-      activityType: h.activityType as NonNullable<
-        Workout["wearable"]
-      >["activityType"],
+      activityType: h.activityType,
       startedAt,
       endedAt,
       importedAt,
@@ -296,9 +317,9 @@ export function validWorkout(
     };
     if (h.caloriesKcal !== undefined) {
       wearable.caloriesKcal = num(h.caloriesKcal, 0, 10000);
-      if (!["active", "reported"].includes(String(h.energyKind)))
+      if (!isChoice(h.energyKind, ["active", "reported"]))
         throw new InputError("Проверь тип энергии Apple Health");
-      wearable.energyKind = h.energyKind as "active" | "reported";
+      wearable.energyKind = h.energyKind;
     }
     for (const key of [
       "heartRateAverage",
@@ -346,6 +367,21 @@ export function validPeriodization(value: unknown): RoutinePeriodization {
   if (!checked.ok) throw new InputError(checked.message);
   return checked.value;
 }
+/** Shared by REST, backup restore and device sync. No extra fields on legacy plans. */
+export function validRoutineOptions(v: Record<string, unknown>, days: unknown[]): Pick<Routine, "eightDayCycle" | "historyScope"> {
+  const options: Pick<Routine, "eightDayCycle" | "historyScope"> = {};
+  if (v.historyScope !== undefined) {
+    if (v.historyScope !== "routine") throw new InputError("Проверь источник весов программы");
+    options.historyScope = v.historyScope;
+  }
+  if (v.eightDayCycle !== undefined) {
+    if (days.length || v.periodization !== undefined || v.cycle !== undefined)
+      throw new InputError("Нельзя совместить недельное расписание и цикл из восьми дней");
+    const cycle = object(v.eightDayCycle);
+    options.eightDayCycle = { start: validProgramDate(cycle.start), day: num(cycle.day, 1, 8, true) };
+  }
+  return options;
+}
 export function validRoutine(
   value: unknown,
   importedExercises: Map<string, Exercise>,
@@ -360,7 +396,7 @@ export function validRoutine(
     throw new InputError("Проверь дни программы");
   const repMin = num(v.repMin, 1, 200, true),
     repMax = num(v.repMax, repMin, 200, true);
-  if (!["repeat", "double"].includes(String(v.progression)))
+  if (!isChoice(v.progression, ["repeat", "double"]))
     throw new InputError("Проверь правило прогрессии");
   const exercises = validWorkout(
     {
@@ -381,13 +417,14 @@ export function validRoutine(
     name: str(v.name, 120, 1),
     notes: str(v.notes, 2000),
     days: v.days.map((d) => num(d, 0, 6, true)),
+    ...validRoutineOptions(v, v.days),
     ...(overrides.length ? { occurrenceOverrides: overrides } : {}),
     exercises: exercises.map((e) => ({
       ...e,
       sets: e.sets.map(({ laidV2: _laidV2, ...s }) => ({ ...s, done: false })),
     })),
     restSeconds: num(v.restSeconds, 15, 600, true),
-    progression: v.progression as Routine["progression"],
+    progression: v.progression,
     repMin,
     repMax,
     incrementKg: num(v.incrementKg, 0.25, 50),
@@ -399,7 +436,7 @@ export function validRoutine(
 export function validSettings(value: unknown): Settings {
   const v = object(value);
   const goals = object(v.goals);
-  if (!["gym", "dumbbells", "bodyweight"].includes(String(v.equipment)))
+  if (!isChoice(v.equipment, ["gym", "dumbbells", "bodyweight"]))
     throw new InputError("Проверьте оборудование");
   if (v.minorMode !== undefined && typeof v.minorMode !== "boolean")
     throw new InputError("Проверьте режим безопасности");
@@ -407,7 +444,7 @@ export function validSettings(value: unknown): Settings {
     goals: Object.fromEntries(
       MUSCLES.map((m) => [m.id, num(goals[m.id], 1, 40, true)]),
     ) as Settings["goals"],
-    equipment: v.equipment as Settings["equipment"],
+    equipment: v.equipment,
     restSeconds: num(v.restSeconds, 15, 600, true),
     revision: validRevision(v.revision),
     ...(v.timeZone !== undefined ? { timeZone: zone(v.timeZone) } : {}),

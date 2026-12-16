@@ -117,10 +117,12 @@ export class HistoryImportService {
       if (entry.machineInstanceId === undefined || machineDefinitions.has(String(entry.machineInstanceId))) continue;
       const machine = validMachine(entry.machineSnapshot);
       if (machine.id !== entry.machineInstanceId) throw new InputError("Тренажёр не совпадает со снимком");
-      await machineRepository.validateModel(machine);
       machineDefinitions.set(machine.id, machine);
       machineProposals.set(machine.id, machine);
     }
+    const machineModels = await machineRepository.validateImportModels(
+      machineProposals.values(), chunk ? runId : undefined,
+    );
     const ids = allEntries.map((e) =>
       typeof e.exerciseId === "string" ? e.exerciseId : "",
     );
@@ -448,9 +450,11 @@ export class HistoryImportService {
       statements.push(this.db.prepare(
         `INSERT ${orReplace}INTO workout_import_dependencies(owner_id,run_id,kind,id,model_id,payload,revision,updated_at) VALUES(?,?,'machine',?,?,?,?,?)`,
       ).bind(this.owner, runId, machine.id, machine.model.id, JSON.stringify(content), 1, stamp));
+    }
+    for (const [modelId, payload] of machineModels) {
       statements.push(this.db.prepare(
         `INSERT ${orReplace}INTO workout_import_dependencies(owner_id,run_id,kind,id,model_id,payload,revision,updated_at) VALUES(?,?,'machine_model',?,?,?,1,?)`,
-      ).bind(this.owner, runId, machine.model.id, machine.model.id, JSON.stringify(machine.model), stamp));
+      ).bind(this.owner, runId, modelId, modelId, payload, stamp));
     }
     for (const e of proposals.values()) {
       statements.push(this.db.prepare(
@@ -459,6 +463,7 @@ export class HistoryImportService {
     }
     if (chunk) {
       const partNote = {
+        parts: chunk.parts, totalWorkouts: chunk.total,
         chunkHash, stagedIds: unique.map((w) => w.id), replacedIds: replacing.map((w) => w.id),
         kept, sourceCount: inputs.length, exercises: [...proposals.values()], exerciseIdMap: idMap,
       };
@@ -532,21 +537,29 @@ export class HistoryImportService {
       "SELECT id,payload FROM workout_import_dependencies WHERE owner_id=? AND run_id=? AND kind='part'",
     ).bind(this.owner, runId).all<{ id: string; payload: string }>();
     const notes = new Map(rows.results.map((r) => [Number(r.id), JSON.parse(r.payload) as {
+      parts?: number; totalWorkouts?: number;
       stagedIds: string[]; replacedIds: string[]; kept: number; sourceCount: number;
       exercises: Exercise[]; exerciseIdMap: Record<string, string>;
     }]));
-    for (let i = 0; i < parts; i++)
-      if (!notes.has(i)) throw new InputError("Не все части импорта записаны. Повтори те же части.");
+    // Do not let a shorter finalize request publish only a prefix. Older staged
+    // parts may have no totals, and clients can omit totalWorkouts.
+    const expectedSources = [...notes.values()].reduce((sum, note) => sum + note.sourceCount, 0);
+    if (notes.size !== parts) throw new InputError("Не все части импорта записаны. Повтори те же части.");
+    for (let i = 0; i < parts; i++) {
+      const note = notes.get(i);
+      if (!note || (note.parts !== undefined && note.parts !== parts) ||
+          (note.totalWorkouts && note.totalWorkouts !== expectedSources))
+        throw new InputError("Не все части импорта записаны. Повтори те же части.");
+    }
     const added = new Set<string>(), replaced = new Set<string>();
     const exercises = new Map<string, Exercise>(), idMap: Record<string, string> = {};
-    let kept = 0, sources = 0;
+    let kept = 0;
     for (const note of notes.values()) {
       note.stagedIds.forEach((id) => added.add(id));
       note.replacedIds.forEach((id) => replaced.add(id));
       note.exercises.forEach((e) => exercises.set(e.id, e));
       Object.assign(idMap, note.exerciseIdMap);
       kept += note.kept;
-      sources += note.sourceCount;
     }
     const newCustom = await this.db.prepare(
       `SELECT COUNT(*) AS count FROM workout_import_dependencies d WHERE d.owner_id=? AND d.run_id=? AND d.kind='custom_exercise'
@@ -559,7 +572,7 @@ export class HistoryImportService {
       throw new InputError("Личный каталог ограничен 200 вариантами. Сопоставь упражнения с библиотекой.");
     const result = {
       imported: added.size, replaced: replaced.size, kept, runId, addedIds: [...added],
-      skipped: sources - added.size, workouts: [], exercises: [...exercises.values()], exerciseIdMap: idMap,
+      skipped: expectedSources - added.size, workouts: [], exercises: [...exercises.values()], exerciseIdMap: idMap,
     };
     await this.db.batch([
       this.releaseOrphanReceipts(runId),

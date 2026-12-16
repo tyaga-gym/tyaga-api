@@ -77,7 +77,7 @@ test("12 @ 2: short rest asks for more rest, long rest asks for confirmation, an
   const baseline: SetEntry = { ...e.sets[1], weight: 20, laidV2: { plan: { ...p, target: { loadKg: 20, reps: 12, min: 12, max: 12, rir: 2, restSeconds: 120 } } } };
   assert.equal(LaidV2Log.restClass(completed(baseline, {}, 90)), "normal");
   assert.equal(LaidV2Log.restClass(completed(baseline, {}, 162)), "normal");
-  assert.equal(LaidV2Progression.restAdvice(e, completed(baseline, { reps: 10, rir: 0 }, 60), baseline)?.rest, 120);
+  assert.equal(LaidV2Progression.restAdvice(e, completed(baseline, { reps: 10, rir: 0 }, 60), baseline)?.rest, 180);
   assert.equal(LaidV2Progression.restAdvice(e, completed(baseline, { reps: 14 }, 300), baseline)?.decrease, undefined);
   assert.equal(LaidV2Progression.upgradeAllowed(e, completed(baseline, { reps: 14, rir: 0 })), false);
   assert.equal(LaidV2Progression.upgradeAllowed(e, completed(baseline, { reps: 14, rir: null })), false);
@@ -204,4 +204,218 @@ test("DUP v2 never converts a heavier off-plan auxiliary set with missing RIR in
   });
   const result = LaidDupPlan.adaptV2AuxSets({ day: "push1", entry, inWave: 0, version: "v2", previousSets: previous, inv: rack });
   assert.deepEqual(result.sets.map((s) => s.weight), [25, 25, 25]);
+});
+
+function prescribedTop(r: Routine, date: string, rir: number | null, rest?: number): Workout {
+  const w = at(r, date);
+  const e = w.exercises[0];
+  return { ...w, exercises: [{ ...e, sets: [completed(e.sets[0], { rir }, rest)] }] };
+}
+
+test("DUP v2: two easier top sets at prescribed reps are actionable in all waves, within-target RIR is not", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  for (const [first, second, onTarget, easier] of [
+    ["2026-12-01", "2026-12-08", 3, 4],
+    ["2026-12-22", "2026-12-29", 2, 3],
+    ["2027-01-19", "2027-01-26", 1, 3],
+  ] as const) {
+    const a = prescribedTop(r, first, easier), b = prescribedTop(r, second, easier);
+    const change = LaidDupPlan.autoMaxes(p, [b, a], second);
+    assert.equal(change?.maxes.bench, 109.5, first);
+    assert.equal(LaidDupPlan.maxesFor(LaidDupPlan.applyAutoMaxes(p, change!), change!.fromWeek - 1).bench, 108);
+    assert.equal(LaidDupPlan.autoMaxes(LaidDupPlan.applyAutoMaxes(p, change!), [a, b], second), null);
+    assert.equal(LaidDupPlan.autoMaxes(p, [prescribedTop(r, first, onTarget), prescribedTop(r, second, onTarget)], second), null);
+    assert.equal(LaidDupPlan.autoMaxes(p, [a, prescribedTop(r, second, onTarget)], second), null);
+    assert.equal(LaidDupPlan.autoMaxes(p, [a, b], second, { minorMode: true }), null);
+  }
+});
+
+test("DUP v2: reserve alone cannot compensate for lighter weight, missing facts, repeated attempts or failure", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  const a = prescribedTop(r, "2026-12-01", 4), b = prescribedTop(r, "2026-12-08", 4);
+  const original = b.exercises[0].sets[0];
+  for (const patch of [
+    { weight: original.weight - 2.5 }, { reps: original.reps - 1 }, { rir: 0 }, { rir: null },
+    { warmup: true }, { done: false }, { laidV2: { ...original.laidV2, rirSource: undefined } },
+    { laidV2: { ...original.laidV2, suppressed: true as const } }, { laidV2: { ...original.laidV2, rest: undefined } },
+  ]) {
+    const invalid = { ...b, exercises: [{ ...b.exercises[0], sets: [{ ...original, ...patch }] }] };
+    assert.equal(LaidDupPlan.autoMaxes(p, [a, invalid], b.date), null, JSON.stringify(patch));
+  }
+  assert.equal(LaidDupPlan.autoMaxes(p, [a, { ...a, id: "copy", date: b.date, programDate: a.date }], b.date), null);
+  assert.equal(LaidDupPlan.autoMaxes(p, [a, { ...b, date: a.date, programDate: b.date }], b.date), null);
+  assert.equal(LaidDupPlan.autoMaxes(p, [a, b, { ...b, revision: 1, exercises: [] }], b.date), null);
+  assert.equal(LaidDupPlan.autoMaxes({ ...p, painFlags: ["bench"] }, [a, b], b.date), null);
+  assert.equal(LaidDupPlan.autoMaxes({ ...p, calibrationLifts: ["bench"] }, [a, b], b.date), null);
+});
+
+test("DUP v2: plan, saved routines, substitution slots and started week agree with the optional calf/core block", () => {
+  for (const extras of [true, false]) {
+    const cycle = LaidDupPlan.routines({ version: "v2", extras, light: true, startMonday: start, maxes: newCycle()[0].periodization!.maxes });
+    const preview = LaidDupPlan.weeklyMuscleVolume({ version: "v2", extras });
+    assert.equal(preview.totalSets, extras ? 124 : 104);
+    assert.deepEqual(LaidDupPlan.cycleMuscleVolume(cycle), preview);
+    const slots = LaidDupPlan.catalogSlots(extras, undefined, "v2");
+    assert.equal(slots.reduce((sum, s) => sum + s.weeklySets, 0), preview.totalSets);
+    const days = cycle.map((r, i) => {
+      assert.equal(validRoutine(r, new Map()).periodization?.extras, extras);
+      const day = at(r, [start, "2026-12-01", "2026-12-02", "2026-12-04", "2026-12-05", "2026-12-06"][i]);
+      assert.deepEqual(day.exercises.map(e => e.exerciseId), r.exercises.map(e => e.exerciseId));
+      return day.exercises.reduce((sum, e) => sum + e.sets.filter(s => !s.warmup).length, 0);
+    });
+    assert.deepEqual(days, extras ? [21, 19, 19, 21, 23, 21] : [13, 19, 19, 13, 19, 21]);
+    assert.deepEqual(LaidDupPlan.upgradeCycleToV2(cycle), cycle);
+  }
+});
+
+test("DUP v2: deficit requires two strong confirmations and never rounds above the cap", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  const options = { energyStatus: "deficit" as const };
+  const a = prescribedTop(r, "2026-12-22", 3), b = prescribedTop(r, "2026-12-29", 4);
+  assert.equal(LaidDupPlan.autoMaxes(p, [a, b], b.date, options), null);
+  const pair = [prescribedTop(r, a.date, 4), b];
+  assert.equal(LaidDupPlan.autoMaxes(p, pair, b.date, options)?.maxes.bench, 109);
+  assert.equal(LaidDupPlan.autoMaxes(p, pair, b.date, { maxJumpFactor: 1.01 })?.maxes.bench, 109);
+});
+
+test("DUP v2: measured pauses up to twice the plan remain useful; a short miss never reduces TM", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  const a = prescribedTop(r, "2026-12-01", 4, 480), b = prescribedTop(r, "2026-12-08", 4, 360);
+  assert.equal(LaidDupPlan.autoMaxes(p, [a, b], b.date)?.maxes.bench, 109.5);
+  for (const [seconds, eligible] of [[168, false], [179, false], [180, true]] as const) {
+    const sample = prescribedTop(r, a.date, 0, seconds);
+    const set = sample.exercises[0].sets[0];
+    assert.equal(LaidV2Log.usableTopRest(set), eligible);
+    assert.equal(LaidV2Log.restClass(set) === "short", !eligible);
+    const missed = prescribedTop(r, b.date, 0);
+    assert.equal(!!LaidDupPlan.autoMaxes(p, [sample, missed], b.date), eligible);
+  }
+  const tooLong = prescribedTop(r, a.date, 4, 481);
+  assert.equal(LaidDupPlan.autoMaxes(p, [tooLong, b], b.date), null);
+  const e = at(r, a.date).exercises[0];
+  const plan = e.sets[1].laidV2!.plan!;
+  const miss = completed(e.sets[0], { rir: 0, reps: 1 }, 95);
+  const advice = LaidV2Progression.restAdvice(e, miss, e.sets[1]);
+  assert.equal(advice?.rest, plan.target.restSeconds + 60);
+  assert.equal(advice?.decrease, undefined);
+  assert.equal(LaidV2Progression.restAdvice(e, completed(e.sets[0], { rir: 1, reps: 1 }, 95), e.sets[1])?.rest, plan.target.restSeconds);
+  assert.equal(LaidV2Progression.restAdvice(e, completed(e.sets[0], { rir: 0 }), e.sets[1])?.decrease, true);
+  assert.equal(LaidV2Progression.restAdvice(e, completed(e.sets[0], { rir: 0, reps: 1 }), e.sets[1])?.decrease, true);
+  assert.equal(LaidV2Progression.restAdvice(e, miss, { ...e.sets[1], done: true }), null);
+  assert.equal(LaidV2Progression.restAdvice(e, miss, { ...e.sets[1], laidV2: { plan, startedAt: 123 } }), null);
+  assert.deepEqual(e.sets[1].laidV2?.plan, plan);
+});
+
+test("DUP v2 schedule only describes the same confirmed lift pair; short rests and different lifts do not pool", async () => {
+  const { BiomechanicsEngine } = await import("../src/domain/BiomechanicsEngine");
+  const cycle = newCycle();
+  const a = prescribedTop(cycle[1], "2026-12-01", 4);
+  const b = prescribedTop(cycle[1], "2026-12-08", 4);
+  const audit = (...ws: Workout[]) => BiomechanicsEngine.auditLaidCycle(cycle, ws, b.date);
+  const signals = (...ws: Workout[]) => audit(...ws).topSetFeedback.filter(s => s.id !== "laid-pull-before-legs");
+  assert.equal(audit().weeklyAxialSets, LaidDupPlan.cycleMuscleVolume(cycle).axialSets);
+  assert.deepEqual(signals(a, b).map(s => s.id), ["laid-bench-up"]);
+  assert.deepEqual(signals(a, prescribedTop(cycle[0], "2026-12-07", 4)), []);
+  assert.deepEqual(signals(a, prescribedTop(cycle[1], b.date, 4, 50)), []);
+  assert.deepEqual(signals(a, b, { ...b, revision: 1, exercises: [] }), []);
+});
+
+test("DUP v2: the table uses direct and indirect counts without re-counting primary groups; cues follow the slot", () => {
+  const cycle = newCycle();
+  const r = cycle[2];
+  const row = r.exercises.find(e => e.exerciseId === "row-chest-supported")!;
+  const volume = LaidDupPlan.cycleMuscleVolume([{ ...r, exercises: [row] }]);
+  const back = volume.muscles.find(m => m.id === "back")!;
+  const arm = volume.muscles.find(m => m.id === "biceps")!;
+  assert.deepEqual([back.direct, back.indirect, back.sets], [4, 0, 4]);
+  assert.deepEqual([arm.direct, arm.indirect, arm.sets], [0, 4, 2]);
+  assert.match(LaidDupPlan.exerciseSpec("pull1", row.exerciseId, undefined, "v2").note!, /в стороны/);
+  assert.match(LaidDupPlan.exerciseSpec("pull2", row.exerciseId, undefined, "v2").note!, /ближе к корпусу/);
+  assert.equal(LaidDupPlan.exerciseSpec("pull2", "row", { [row.exerciseId]: "row" }, "v2").note, undefined);
+});
+
+test("DUP v2: the same strong pair does not lose a step for long levers", () => {
+  const bench = newCycle()[1];
+  const ws = ["2026-12-01", "2026-12-08"].map(d => {
+    const w = prescribedTop(bench, d, 3);
+    w.exercises[0].sets[0].reps += 3;
+    return w;
+  });
+  const step = (longLevers: boolean) => LaidDupPlan.autoMaxes(bench.periodization!, ws, ws[1].date, { longLevers })?.maxes.bench;
+  assert.equal(step(false), 110.5);
+  assert.equal(step(true), step(false));
+});
+
+test("DUP v2: two easier M/H days need explicit confirmation; the background job preserves an accepted stage", () => {
+  const r = newCycle()[1], p = { ...r.periodization!, autoEscalate: true };
+  const ws = [prescribedTop(r, "2026-12-08", 4), prescribedTop(r, "2026-12-15", 4)];
+  const date = ws[1].date;
+  const opts = { automatic: true };
+  const suggestions = LaidDupPlan.tmAutoregSuggestions(p, ws, date);
+  assert.deepEqual(suggestions.map(x => [x.lift, x.needsConfirmation]), [["bench", true]]);
+  assert.equal(LaidDupPlan.autoMaxes(p, ws, date, opts), null);
+  const accepted = LaidDupPlan.autoMaxes(p, ws, date)!;
+  assert.equal(accepted.maxes.bench, 109.5);
+  const saved = validRoutine({ ...r, periodization: LaidDupPlan.applyAutoMaxes(p, accepted) }, new Map());
+  assert.equal(LaidDupPlan.autoMaxes(saved.periodization!, ws, date, opts), null);
+  assert.equal(LaidDupPlan.maxesFor(saved.periodization!, 3).bench, 109.5);
+  assert.equal(LaidDupPlan.autoMaxes(p, [prescribedTop(r, "2026-12-01", 4), ws[0]], ws[0].date, opts)?.maxes.bench, 109.5);
+});
+
+test("DUP v2: accepted TM evidence survives reload, but includes neither later results nor facts persisted in the stage", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  const logs = [top(r,"2026-12-01",{reps: 3, rir: 5}, 400), top(r,"2026-12-08",{reps: 5, rir: 4})];
+  const today = "2026-12-08";
+  const proposed = LaidDupPlan.v2TmChanges(p, [...logs, top(r,"2026-12-15")], today, {});
+  assert.equal(proposed.scheduled.length, 0);
+  assert.equal(proposed.updates.length, 1);
+  const { pair, improvedOver } = proposed.updates[0].evidence;
+  assert.equal(improvedOver, undefined);
+  assert.deepEqual(pair.map(s => [s.date,s.reps,s.rir,s.restSeconds,s.normalRest]), [
+    ["2026-12-01",3,5,400,false],[today,5,4,210,true],
+  ]);
+  assert.deepEqual(Object.keys(proposed.stages[0]).sort(), ["evidence","fromWeek","kg","lift"]);
+  assert.deepEqual(proposed.stages[0].evidence, ["push1:2026-12-01","push1:2026-12-08"]);
+  const applied = { ...p, v2TmStages: structuredClone(proposed.stages) };
+  const saved = LaidDupPlan.v2TmChanges(applied, [...logs].reverse(), today, {});
+  assert.equal(saved.changed, false);
+  assert.deepEqual(saved.updates, []);
+  assert.deepEqual(saved.scheduled, proposed.updates);
+  const edited = { ...logs[1], revision: 9, exercises: [] };
+  assert.deepEqual(LaidDupPlan.v2TmChanges(applied, [...logs,edited], today, {}).scheduled, []);
+});
+
+test("DUP v2: compare actual results only against two distinct prior same-stimulus visits, not against planned RIR", () => {
+  const r = newCycle()[1], p = r.periodization!;
+  const log = ["2026-12-01", "2026-12-08", "2026-12-22", "2026-12-29"].map((date, i) =>
+    top(r, date, { rir: i < 2 ? 2 : 4, reps: i % 2 ? 5 : 3 }));
+  const signals = LaidDupPlan.v2LiftSignals(p, log, "2026-12-29", "bench", 4);
+  assert.equal(signals.length, 4);
+  const [s,m,a,b] = signals;
+  const result = LaidV2Progression.evidence(signals,[a,b]);
+  assert.deepEqual(result.improvedOver, [s,m]);
+  // No improvement via RIR alone, a poorer reserve, two days on one date, or a distant low when a newer baseline exists.
+  for (const prior of [[s], [s,{...m,date:s.date}], [{...s,weight:a.weight},m], [{...s,rir:5},m],
+    [{...s,normalRest:false},m], [{...s,context:"different"},m], [s,m,{...s,date:"2026-12-15",weight:a.weight+1}],
+    [{...s,date:"2026-12-18"},m]]) {
+    assert.equal(LaidV2Progression.evidence([...prior,a,b],[a,b]).improvedOver, undefined);
+  }
+});
+
+test("DUP v2: preview compares the same future week on both paths and matches the actual first and back-off sets", () => {
+  const cycle = newCycle(), r = cycle[1];
+  const p = { ...r.periodization!, deloadWeeks: [3] };
+  const change = { lift: "bench" as const, fromMax: 108, toMax: 109.5 };
+  const rawWeek = LaidDupPlan.rawWeekStart(p,3);
+  assert.equal(rawWeek,4);
+  assert.deepEqual(LaidDupPlan.v2TmPreview(p,3,change), []);
+  assert.deepEqual(LaidDupPlan.v2TmPreview({ ...p, painFlags:["bench"] },rawWeek,change), []);
+  assert.deepEqual(LaidDupPlan.v2TmPreview(p,rawWeek,{ ...change,lift:"squat" }).map(d => d.slot),["legs1","legs2"]);
+  const [{before,after}] = LaidDupPlan.v2TmPreview(p,rawWeek,change);
+  assert.deepEqual([before.heavy.weightKg,after.heavy.weightKg,before.work.weightKg,after.work.weightKg],[105,107.5,95,95]);
+  const logs = [top(r,"2026-12-08",{reps:5,rir:4}),top(r,"2026-12-15",{reps:6,rir:4})];
+  const next = { ...p, v2TmStages: LaidDupPlan.v2TmChanges(p,logs,"2026-12-15",{}).stages };
+  assert.equal(LaidDupPlan.maxesFor(next,3).bench,change.toMax);
+  const sets = at({...r,periodization:next},"2026-12-29").exercises[0].sets;
+  assert.deepEqual(sets.map(s => [s.weight,s.reps]), [after.heavy,...Array(after.work.sets).fill(after.work)].map(s => [s.weightKg,s.reps]));
 });

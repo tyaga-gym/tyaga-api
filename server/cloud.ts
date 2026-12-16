@@ -3,7 +3,7 @@
 // carry the session cookie, the Android app sends the same token as Bearer.
 import worker, { handleApi, type Env } from "./index";
 export { RestTimerCoordinator } from "./RestTimerCoordinator";
-import { BodyTooLargeError, extractSessionToken, json, readTextLimited, withD1Retry } from "./http";
+import { BodyTooLargeError, extractSessionToken, json, readTextLimited, storageUnavailable, withD1Retry } from "./http";
 
 const MAX_BODY_BYTES = 500_000;
 const MAX_AUTH_BODY_BYTES = 12_000;
@@ -133,7 +133,8 @@ export default {
     if (!url.pathname.startsWith("/api/")) return worker.fetch(request, env);
     if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
     const origin = request.headers.get("Origin");
-    const response = await api(request, env, url);
+    // Gateway lookups happen before handleApi: keep the same JSON and CORS contract on failure.
+    const response = await api(request, env, url).catch(storageUnavailable);
     if (!origin || origin === url.origin) return response;
     return withCors(response, true);
   },

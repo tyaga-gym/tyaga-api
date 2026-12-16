@@ -1,12 +1,15 @@
 import { isCalendarDate } from "../src/lib/calendar";
 import {
   InputError,
+  isChoice,
+  utcMilliseconds,
   object,
   str,
   num,
   validCycle,
   validMachine,
   validPeriodization,
+  validRoutineOptions,
   validOccurrenceOverrides,
   validProgramDate,
   validSettings,
@@ -73,7 +76,6 @@ const TABLES: Record<SyncKind, { columns: Column[]; key: string; read: string; u
     remove: "DELETE FROM favorite_exercises WHERE owner_id = ? AND exercise_id = ?",
   },
 };
-const VERSION = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const MAX_DOC_PAYLOAD_CHARS = 100_000;
 const SINGLE_PK_OWNER_CHECKS: Partial<Record<SyncKind, string>> = {
   workout: "SELECT owner_id FROM workouts WHERE id = ?",
@@ -83,10 +85,7 @@ const SINGLE_PK_OWNER_CHECKS: Partial<Record<SyncKind, string>> = {
 type VersionRow = { seq: number; kind: SyncKind; doc_id: string; version_at: string; deleted: number };
 
 function canonicalVersionAt(raw: string): string {
-  if (!VERSION.test(raw)) throw new InputError("Некорректная версия документа");
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) throw new InputError("Некорректная версия документа");
-  return new Date(ms).toISOString();
+  return new Date(utcMilliseconds(raw, "Некорректная версия документа")).toISOString();
 }
 
 function isNewerVersion(incoming: string, current: string | undefined): boolean {
@@ -242,8 +241,9 @@ function validateRoutineSyncPayload(id: string, payload: Record<string, unknown>
   )
     throw new InputError("Проверь дни программы");
   for (const d of payload.days) num(d, 0, 6, true);
+  Object.assign(payload, validRoutineOptions(payload, payload.days));
   num(payload.restSeconds, 15, 600, true);
-  if (!["repeat", "double"].includes(String(payload.progression)))
+  if (!isChoice(payload.progression, ["repeat", "double"]))
     throw new InputError("Проверь правило прогрессии");
   const repMin = num(payload.repMin, 1, 200, true);
   num(payload.repMax, repMin, 200, true);
@@ -300,6 +300,10 @@ function parseDoc(value: unknown): SyncDoc {
     }
     if (kind === "workout") {
       validateWorkoutSyncPayload(id, String(row.date), payload);
+      // The row is authoritative: older clients can move the date in the row only.
+      // Keep the parsed payload (which /api/data reads) aligned with that row.
+      if (payload.id !== id || payload.date !== row.date)
+        row.payload = JSON.stringify({ ...payload, id, date: row.date });
     }
     if (kind === "settings") {
       validSettings({ ...payload, revision: row.revision });

@@ -7,6 +7,7 @@ import {
   validSettings,
   validRevision,
   InputError,
+  parseRequestJson,
   validRoutine,
   str,
   num,
@@ -31,7 +32,7 @@ import { NutritionRepository } from "./NutritionRepository";
 import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
 import { handleRestPush } from "./RestPushRoutes";
-import { BodyTooLargeError, json, readTextLimited } from "./http";
+import { BodyTooLargeError, json, readTextLimited, storageUnavailable } from "./http";
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
@@ -66,11 +67,8 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
     const origin = request.headers.get("Origin");
     if (!origin || origin !== url.origin)
       return json({ error: "Недопустимый источник запроса" }, 403);
-    if (
-      !(request.headers.get("Content-Type") ?? "").startsWith(
-        "application/json",
-      )
-    )
+    const mediaType = request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+    if (mediaType !== "application/json")
       return json({ error: "Требуется JSON" }, 415);
   }
   const readJson = () => readBody(request, preReadBody);
@@ -89,21 +87,7 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
     if (error instanceof AuthError) return json({ error: error.message }, error.status);
     if (error instanceof InputError) return json({ error: error.message }, 400);
     if (error instanceof URIError) return json({ error: "Некорректный адрес" }, 400);
-    if (error instanceof SyntaxError)
-      return json({ error: "Некорректный JSON" }, 400);
-    console.error(
-      "Workout storage request failed",
-      request.method,
-      url.pathname,
-      error instanceof Error ? `${error.name}: ${error.message}` : "unknown",
-    );
-    return json(
-      {
-        error:
-          "Не удалось обратиться к хранилищу. Форма остаётся открытой — попробуйте ещё раз.",
-      },
-      503,
-    );
+    return storageUnavailable(error);
   }
 }
 
@@ -590,7 +574,7 @@ async function readBody(request: Request, preReadBody?: string) {
   const body = preReadBody ?? (await readTextLimited(request, MAX_BODY_BYTES));
   if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES)
     throw new BodyTooLargeError("Слишком большой запрос");
-  return JSON.parse(body);
+  return parseRequestJson(body);
 }
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

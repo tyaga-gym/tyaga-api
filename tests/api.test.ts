@@ -793,6 +793,7 @@ test("sync endpoints run on D1: triggers record changes and newer documents appl
     assert.deepEqual(applied, { applied: 1, skipped: 1 });
     const data = (await (await request("/api/data")).json()) as any;
     assert.equal(data.workouts[0].id, w.id);
+    assert.equal(data.workouts[0].date, newer.row.date);
     assert.equal((await (await request("/api/sync/changes?since=" + page.cursor)).json() as any).docs[0].versionAt, newer.versionAt);
     assert.equal((await request("/api/sync/apply", "POST", { docs: [{ ...newer, kind: "accounts" }] })).status, 400);
   } finally {
