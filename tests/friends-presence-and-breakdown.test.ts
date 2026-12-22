@@ -7,8 +7,8 @@ import {
   type FriendAthleteWorkouts,
   type FriendWorkoutBreakdown,
   type FriendsData,
-} from "../src/domain/FriendsService";
-import { entrySpec, makeWorkout, type Workout } from "../src/lib/model";
+} from "@tyaga-app/core/domain/FriendsService";
+import { entrySpec, makeWorkout, type Workout } from "@tyaga-app/core/lib/model";
 
 test("FriendsService.isOnline and liveFocusLabel handle workout activity cleanly", () => {
   const now = 1_750_000_000_000;
@@ -142,8 +142,8 @@ test("friends API: live online workout status, athlete workouts list and authori
     });
 
   try {
-    for (const file of (await readdir("drizzle")).filter((p) => p.endsWith(".sql")).sort()) {
-      for (const statement of (await readFile("drizzle/" + file, "utf8"))
+    for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((p) => p.endsWith(".sql")).sort()) {
+      for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8"))
         .split("--> statement-breakpoint")
         .filter((s) => s.trim())) {
         await db.prepare(statement.trim()).run();

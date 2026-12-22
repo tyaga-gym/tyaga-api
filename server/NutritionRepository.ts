@@ -10,9 +10,9 @@ import type {
   NutritionProfile,
   NutritionState,
   TrainingLevel,
-} from "../src/domain/AdaptiveNutritionEngine";
-import type { EnergyStatus } from "../src/domain/DeloadEngine";
-import { isCalendarDate } from "../src/lib/calendar";
+} from "@tyaga-app/core/domain/AdaptiveNutritionEngine";
+import type { EnergyStatus } from "@tyaga-app/core/domain/DeloadEngine";
+import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
 import { AuthError } from "./AccountService";
 import { InputError, num, object, str } from "./validation";
 

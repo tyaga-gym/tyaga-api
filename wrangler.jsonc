@@ -3,5 +3,5 @@
   "main": "server/local.ts",
   "compatibility_date": "2025-09-27",
   "assets": { "directory": "dist/client", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "/", "/index.html"] },
-  "d1_databases": [{ "binding": "DB", "database_name": "tyaga", "database_id": "local-tyaga", "migrations_dir": "drizzle" }]
+  "d1_databases": [{ "binding": "DB", "database_name": "tyaga", "database_id": "local-tyaga", "migrations_dir": "node_modules/@tyaga-app/core/drizzle" }]
 }

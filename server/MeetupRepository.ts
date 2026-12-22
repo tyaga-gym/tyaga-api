@@ -1,11 +1,11 @@
-import { localDate } from "../src/lib/calendar";
-import { FriendsService } from "../src/domain/FriendsService";
+import { localDate } from "@tyaga-app/core/lib/calendar";
+import { FriendsService } from "@tyaga-app/core/domain/FriendsService";
 import type {
   TrainingMeetup,
   MeetupParticipant,
-} from "../src/domain/TrainingMeetups";
-import type { AccountProfile } from "../src/lib/account";
-import type { Workout } from "../src/lib/model";
+} from "@tyaga-app/core/domain/TrainingMeetups";
+import type { AccountProfile } from "@tyaga-app/core/lib/account";
+import type { Workout } from "@tyaga-app/core/lib/model";
 import { AuthError } from "./AccountService";
 import { InputError, object, str } from "./validation";
 type MeetingRow = {

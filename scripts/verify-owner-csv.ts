@@ -3,12 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { ImportMapping } from "../src/domain/ImportMapping";
-import { CsvTable, WorkoutImport } from "../src/domain/WorkoutImport";
-import { StrengthExercises } from "../src/domain/StrengthExercises";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { volumeSummary, makeWorkout, estimatedOneRepMax, exerciseById } from "../src/lib/model";
-import type { Workout } from "../src/lib/types";
+import { ImportMapping } from "@tyaga-app/core/domain/ImportMapping";
+import { CsvTable, WorkoutImport } from "@tyaga-app/core/domain/WorkoutImport";
+import { StrengthExercises } from "@tyaga-app/core/domain/StrengthExercises";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { volumeSummary, makeWorkout, estimatedOneRepMax, exerciseById } from "@tyaga-app/core/lib/model";
+import type { Workout } from "@tyaga-app/core/lib/types";
 
 const CASES: Array<[string, string]> = [
   ["Bench Press (Barbell)", "bench"],
@@ -69,7 +69,8 @@ assert.equal(strengthRows.length, 6);
 const bench = stored.flatMap((w) => w.exercises).find((e) => e.exerciseId === "bench")!;
 const e1rm = estimatedOneRepMax(bench.sets[0] as never, bench as never);
 assert.ok(e1rm !== null && e1rm > bench.sets[0].weight);
-assert.ok(exerciseById("bench").recording.e1rmEligible);
+const benchDef = exerciseById("bench");
+assert.ok(benchDef && benchDef.recording.e1rmEligible);
 const plan = {
   id: "p",
   name: "Верх тела",
@@ -105,8 +106,8 @@ const mf = new Miniflare(
 );
 try {
   const db = await mf.getD1Database("DB");
-  for (const file of (await readdir("drizzle")).filter((p) => p.endsWith(".sql")).sort())
-    for (const statement of (await readFile("drizzle/" + file, "utf8")).split("--> statement-breakpoint").filter((s) => s.trim()))
+  for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((p) => p.endsWith(".sql")).sort())
+    for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8")).split("--> statement-breakpoint").filter((s) => s.trim()))
       await db.prepare(statement.trim()).run();
   const base = "http://localhost";
   const reg = await mf.dispatchFetch(base + "/api/auth/register", {

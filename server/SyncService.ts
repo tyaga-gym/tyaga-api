@@ -1,4 +1,4 @@
-import { isCalendarDate } from "../src/lib/calendar";
+import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
 import {
   InputError,
   isChoice,

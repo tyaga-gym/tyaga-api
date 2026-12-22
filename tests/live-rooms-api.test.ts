@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { RoomCode } from "../src/domain/LiveSession";
+import { RoomCode } from "@tyaga-app/core/domain/LiveSession";
 
 /** Миграции из drizzle/ на пустой D1; владелец запроса регистрируется при первом обращении. */
 async function sandbox() {
@@ -20,8 +20,8 @@ async function sandbox() {
     }),
   );
   const db = await mf.getD1Database("DB");
-  for (const file of (await readdir("drizzle")).filter((p) => p.endsWith(".sql")).sort())
-    for (const statement of (await readFile("drizzle/" + file, "utf8"))
+  for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((p) => p.endsWith(".sql")).sort())
+    for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8"))
       .split("--> statement-breakpoint")
       .filter((s) => s.trim()))
       await db.prepare(statement.trim()).run();

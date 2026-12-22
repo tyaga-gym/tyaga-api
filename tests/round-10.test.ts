@@ -1,15 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LaidDupPlan, LAID_WEEKS } from "../src/domain/LaidDupPlan";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { WarmupPlanner } from "../src/domain/WarmupPlanner";
-import { PlateLoadingCalculator } from "../src/domain/PlateLoadingCalculator";
-import { EXERCISES, exerciseById, makeWorkout } from "../src/lib/model";
+import { LaidDupPlan, LAID_WEEKS } from "@tyaga-app/core/domain/LaidDupPlan";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { WarmupPlanner } from "@tyaga-app/core/domain/WarmupPlanner";
+import { PlateLoadingCalculator } from "@tyaga-app/core/domain/PlateLoadingCalculator";
+import { EXERCISES, exerciseById, makeWorkout } from "@tyaga-app/core/lib/model";
 import { readFile, readdir } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { InputError, validPeriodization, validRoutine } from "../server/validation";
-import { JournalBackup } from "../src/domain/JournalBackup";
-import type { LaidDay, LaidMaxes, Routine, SetEntry, Workout } from "../src/lib/types";
+import { JournalBackup } from "@tyaga-app/core/domain/JournalBackup";
+import type { LaidDay, LaidMaxes, Routine, SetEntry, Workout } from "@tyaga-app/core/lib/types";
 
 const MAXES: LaidMaxes = { squat: 100, bench: 80, deadlift: 140, ohp: 60 };
 const TZ = "UTC";
@@ -485,8 +485,8 @@ async function sandbox() {
     cf: false,
   }));
   const db = await mf.getD1Database("DB");
-  for (const file of (await readdir("drizzle")).filter((f) => f.endsWith(".sql")).sort())
-    for (const statement of (await readFile("drizzle/" + file, "utf8")).split("--> statement-breakpoint").filter((x) => x.trim()))
+  for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((f) => f.endsWith(".sql")).sort())
+    for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8")).split("--> statement-breakpoint").filter((x) => x.trim()))
       await db.prepare(statement.trim()).run();
   const base = "http://localhost";
   const cookies = new Map<string, Promise<string>>();
@@ -560,7 +560,7 @@ test("R10-REQ05: сервер сохраняет периодизацию, от�
 });
 
 // ---- Доработка 1 ----
-import { PlateApplication } from "../src/domain/PlateApplication";
+import { PlateApplication } from "@tyaga-app/core/domain/PlateApplication";
 
 const setOf = (weight: number, extra: Partial<SetEntry> = {}): SetEntry => ({
   id: crypto.randomUUID(),

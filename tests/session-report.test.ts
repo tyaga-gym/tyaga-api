@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SessionReport } from "../src/domain/SessionReport";
-import { WarmupPlanner } from "../src/domain/WarmupPlanner";
-import { makeWorkout, muscleLoad, exerciseCatalog } from "../src/lib/model";
-import { AppleHealthImport, healthDate } from "../src/domain/AppleHealthImport";
-import { WgerExerciseAdapter, type WgerSnapshot } from "../src/domain/WgerExercise";
+import { SessionReport } from "@tyaga-app/core/domain/SessionReport";
+import { WarmupPlanner } from "@tyaga-app/core/domain/WarmupPlanner";
+import { makeWorkout, muscleLoad, exerciseCatalog } from "@tyaga-app/core/lib/model";
+import { AppleHealthImport, healthDate } from "@tyaga-app/core/domain/AppleHealthImport";
+import { WgerExerciseAdapter, type WgerSnapshot } from "@tyaga-app/core/domain/WgerExercise";
 import { WGER_CURRENT as reviewed, WGER_PREVIOUS_RU as previous } from "../server/wgerCatalog";
 import { PersonalExerciseFactory } from "../server/PersonalExerciseFactory";
 test("50 kg bench scaffolds 20/30/40 warmups; total work and direct preparation remain visible separately",()=> {

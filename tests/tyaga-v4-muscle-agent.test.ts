@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EXERCISE_PROFILES_V3, ALL_BIOMECH_PROFILES_V3 } from "../src/domain/BiomechanicsCatalogV3";
-import { BiomechanicalMuscleAgent } from "../src/domain/BiomechanicalMuscleAgent";
-import { BiomechanicalVerifier } from "../src/domain/BiomechanicalVerifier";
-import { KinematicMuscleSolver, makeDescriptor } from "../src/domain/KinematicMuscleSolver";
-import { SEED_KINEMATICS_74 } from "../src/domain/KinematicSeed74";
-import type { AnatomicalMuscleIdV4 } from "../src/domain/KinematicTypesV4";
+import { EXERCISE_PROFILES_V3, ALL_BIOMECH_PROFILES_V3 } from "@tyaga-app/core/domain/BiomechanicsCatalogV3";
+import { BiomechanicalMuscleAgent } from "@tyaga-app/core/domain/BiomechanicalMuscleAgent";
+import { BiomechanicalVerifier } from "@tyaga-app/core/domain/BiomechanicalVerifier";
+import { KinematicMuscleSolver, makeDescriptor } from "@tyaga-app/core/domain/KinematicMuscleSolver";
+import { SEED_KINEMATICS_74 } from "@tyaga-app/core/domain/KinematicSeed74";
+import type { AnatomicalMuscleIdV4 } from "@tyaga-app/core/domain/KinematicTypesV4";
 import { BiomechanicsAgentService } from "../server/BiomechanicsAgentService";
 
 const solver = new KinematicMuscleSolver();

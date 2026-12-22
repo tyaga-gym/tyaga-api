@@ -39,8 +39,8 @@ test("production cloud entry arms a real SQLite Durable Object and sends only to
   }));
   try {
     const db = await mf.getD1Database("DB");
-    for (const file of (await readdir("drizzle")).filter((name) => name.endsWith(".sql")).sort()) {
-      const sql = await readFile(`drizzle/${file}`, "utf8");
+    for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((name) => name.endsWith(".sql")).sort()) {
+      const sql = await readFile(`node_modules/@tyaga-app/core/drizzle/${file}`, "utf8");
       for (const statement of sql.split("--> statement-breakpoint").filter((part) => part.trim())) {
         await db.prepare(statement).run();
       }

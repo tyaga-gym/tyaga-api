@@ -1,0 +1,77 @@
+openapi: 3.1.0
+info:
+  title: Tyaga API
+  version: 0.1.0
+  description: Cloudflare Workers + D1 REST API for the Tyaga strength-training journal ecosystem.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local wrangler dev
+paths:
+  /api/health:
+    get:
+      summary: Liveness check
+      responses:
+        "200":
+          description: Service is running
+  /api/health/deps:
+    get:
+      summary: Readiness check (DB reachability and verifier mode, no internal details)
+      responses:
+        "200":
+          description: Dependencies healthy
+        "503":
+          description: Database unavailable
+  /api/auth/session:
+    get:
+      summary: Active session state
+      responses:
+        "200":
+          description: Registration flag and active profile (if signed in)
+  /api/auth/register:
+    post:
+      summary: Register account
+      responses:
+        "201":
+          description: Account created
+        "409":
+          description: Email already registered
+  /api/auth/login:
+    post:
+      summary: Sign in
+      responses:
+        "200":
+          description: Signed in
+        "401":
+          description: Invalid credentials
+  /api/data:
+    get:
+      summary: Fetch consistent snapshot of workouts and settings
+      responses:
+        "200":
+          description: Workouts and settings snapshot
+  /api/workouts:
+    put:
+      summary: Optimistic-concurrency upsert of workout
+      responses:
+        "200":
+          description: Saved workout
+        "409":
+          description: Revision conflict
+  /api/sync/changes:
+    get:
+      summary: Incremental replication feed (capabilities=machines-v1)
+      responses:
+        "200":
+          description: Page of changed documents
+  /api/sync/apply:
+    post:
+      summary: Apply replicated documents (LWW by versionAt)
+      responses:
+        "200":
+          description: Applied count
+  /api/v4/biomechanics/resolve:
+    post:
+      summary: Resolve exercise kinematics through D1 cache, LLM/VLM, deterministic solver, and verifier (with optional Rattle sidecar)
+      responses:
+        "200":
+          description: Verified biomechanical assignment

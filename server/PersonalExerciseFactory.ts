@@ -1,7 +1,7 @@
-import type { Exercise, Equipment, MuscleRole, RecordingSpec } from "../src/lib/types";
-import { ANATOMICAL_MUSCLES, MUSCLES } from "../src/data/muscles";
+import type { Exercise, Equipment, MuscleRole, RecordingSpec } from "@tyaga-app/core/lib/types";
+import { ANATOMICAL_MUSCLES, MUSCLES } from "@tyaga-app/core/data/muscles";
 import { object, str, num, InputError } from "./validation";
-import { exerciseById } from "../src/lib/catalog";
+import { exerciseById } from "@tyaga-app/core/lib/catalog";
 
 export async function digest(text: string) {
   const hash = await crypto.subtle.digest(

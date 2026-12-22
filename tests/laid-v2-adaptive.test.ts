@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { validWorkout, validRoutine } from "../server/validation";
-import { LaidDupPlan } from "../src/domain/LaidDupPlan";
-import { LaidV2Log } from "../src/domain/LaidV2Log";
-import { LaidV2Progression } from "../src/domain/LaidV2Progression";
-import { OneRepMaxFormulas } from "../src/domain/OneRepMaxFormulas";
-import { toProgressionInventory } from "../src/domain/ProgressionEngine";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { newDraft, parseDraft } from "../src/lib/draft";
-import { makeExerciseEntry } from "../src/lib/model";
-import type { LaidDay, Routine, SetEntry, Workout } from "../src/lib/types";
+import { LaidDupPlan } from "@tyaga-app/core/domain/LaidDupPlan";
+import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
+import { LaidV2Progression } from "@tyaga-app/core/domain/LaidV2Progression";
+import { OneRepMaxFormulas } from "@tyaga-app/core/domain/OneRepMaxFormulas";
+import { toProgressionInventory } from "@tyaga-app/core/domain/ProgressionEngine";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { newDraft, parseDraft } from "@tyaga-app/core/lib/draft";
+import { makeExerciseEntry } from "@tyaga-app/core/lib/model";
+import type { LaidDay, Routine, SetEntry, Workout } from "@tyaga-app/core/lib/types";
 
 const start = "2026-11-30";
 const newCycle = () => LaidDupPlan.routines({
@@ -175,14 +175,14 @@ test("DUP v2 converts each anchor once and smooth e1RM never invents body mass o
 });
 
 test("DUP v2 rejects a moved heavy leg day beside the same movement during deload", async () => {
-  const { TrainingCalendar } = await import("../src/domain/TrainingCalendar");
+  const { TrainingCalendar } = await import("@tyaga-app/core/domain/TrainingCalendar");
   const cycle = newCycle();
   assert.equal(TrainingCalendar.v2DeloadCollision(cycle, cycle[0], "2027-01-04", "2027-01-12", []), true);
   assert.equal(TrainingCalendar.v2DeloadCollision(cycle, cycle[0], "2027-01-04", "2027-01-13", []), false);
 });
 
 test("DUP v2 describes prior reps only with three independent matching conditions", async () => {
-  const { LaidV2Review } = await import("../src/domain/LaidV2Review");
+  const { LaidV2Review } = await import("@tyaga-app/core/domain/LaidV2Review");
   const day = newCycle()[1];
   const draft = at(day, "2026-12-01");
   const entry = draft.exercises.find((e) => e.exerciseId === "incline-db")!;
@@ -307,7 +307,7 @@ test("DUP v2: measured pauses up to twice the plan remain useful; a short miss n
 });
 
 test("DUP v2 schedule only describes the same confirmed lift pair; short rests and different lifts do not pool", async () => {
-  const { BiomechanicsEngine } = await import("../src/domain/BiomechanicsEngine");
+  const { BiomechanicsEngine } = await import("@tyaga-app/core/domain/BiomechanicsEngine");
   const cycle = newCycle();
   const a = prescribedTop(cycle[1], "2026-12-01", 4);
   const b = prescribedTop(cycle[1], "2026-12-08", 4);

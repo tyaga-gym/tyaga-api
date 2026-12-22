@@ -1,8 +1,8 @@
 import { MachineRepository } from "./MachineRepository";
 import { validMachine } from "./validation";
-import type { Exercise, Workout, WorkoutExercise } from "../src/lib/types";
-import { exerciseById } from "../src/lib/model";
-import { normalizeSearch } from "../src/lib/search";
+import type { Exercise, Workout, WorkoutExercise } from "@tyaga-app/core/lib/types";
+import { exerciseById } from "@tyaga-app/core/lib/model";
+import { normalizeSearch } from "@tyaga-app/core/lib/search";
 import { ExerciseRepository } from "./ExerciseRepository";
 import { ProductRepository } from "./ProductRepository";
 import { PersonalExerciseFactory, digest } from "./PersonalExerciseFactory";
@@ -112,7 +112,7 @@ export class HistoryImportService {
     });
     const machineRepository = new MachineRepository(this.db, this.owner);
     const machineDefinitions = await machineRepository.definitions();
-    const machineProposals = new Map<string, import("../src/lib/types").MachineInstance>();
+    const machineProposals = new Map<string, import("@tyaga-app/core/lib/types").MachineInstance>();
     for (const entry of allEntries) {
       if (entry.machineInstanceId === undefined || machineDefinitions.has(String(entry.machineInstanceId))) continue;
       const machine = validMachine(entry.machineSnapshot);

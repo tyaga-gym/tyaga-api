@@ -1,10 +1,10 @@
-import { LaidV2Log } from "../src/domain/LaidV2Log";
-import { ExecutionProfile } from "../src/domain/ExecutionProfile";
-import { MachineRegistry } from "../src/domain/MachineRegistry";
-import type { MachineInstance, RoutineOccurrenceOverride, RoutinePeriodization, SetEntry } from "../src/lib/types";
-import { MAX_OCCURRENCE_OVERRIDES } from "../src/domain/TrainingCalendar";
-import { PeriodizationRules } from "../src/domain/PeriodizationRules";
-import { isCalendarDate } from "../src/lib/calendar";
+import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
+import { ExecutionProfile } from "@tyaga-app/core/domain/ExecutionProfile";
+import { MachineRegistry } from "@tyaga-app/core/domain/MachineRegistry";
+import type { MachineInstance, RoutineOccurrenceOverride, RoutinePeriodization, SetEntry } from "@tyaga-app/core/lib/types";
+import { MAX_OCCURRENCE_OVERRIDES } from "@tyaga-app/core/domain/TrainingCalendar";
+import { PeriodizationRules } from "@tyaga-app/core/domain/PeriodizationRules";
+import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
 import {
   exerciseById,
   MUSCLES,
@@ -16,7 +16,7 @@ import {
   type Exercise,
   type Routine,
   type RoutineCycle,
-} from "../src/lib/model";
+} from "@tyaga-app/core/lib/model";
 export class InputError extends Error {}
 
 /** Only invalid request JSON is a client error; stored JSON is handled separately. */

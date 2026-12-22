@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LaidDupPlan, LAID_WEEKS } from "../src/domain/LaidDupPlan";
-import { PeriodizationRules } from "../src/domain/PeriodizationRules";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { TrainingVolume } from "../src/domain/TrainingVolume";
-import { BiomechanicsEngine } from "../src/domain/BiomechanicsEngine";
-import { ExerciseAlternativesFinder } from "../src/domain/ExerciseAlternatives";
+import { LaidDupPlan, LAID_WEEKS } from "@tyaga-app/core/domain/LaidDupPlan";
+import { PeriodizationRules } from "@tyaga-app/core/domain/PeriodizationRules";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { TrainingVolume } from "@tyaga-app/core/domain/TrainingVolume";
+import { BiomechanicsEngine } from "@tyaga-app/core/domain/BiomechanicsEngine";
+import { ExerciseAlternativesFinder } from "@tyaga-app/core/domain/ExerciseAlternatives";
 import { InputError, validPeriodization } from "../server/validation";
-import { exerciseById, makeExerciseEntry, makeSets } from "../src/lib/model";
-import type { LaidMaxes, Workout } from "../src/lib/types";
+import { exerciseById, makeExerciseEntry, makeSets } from "@tyaga-app/core/lib/model";
+import type { LaidMaxes, Workout } from "@tyaga-app/core/lib/types";
 
 const MAXES: LaidMaxes = { squat: 120, bench: 100, deadlift: 160, ohp: 65 };
 const START = "2026-11-09";

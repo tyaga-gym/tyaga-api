@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { makeWorkout } from "../src/lib/model";
-import type { Workout, WorkoutExercise } from "../src/lib/model";
-import type { LiveState } from "../src/lib/liveRoom";
+import { makeWorkout } from "@tyaga-app/core/lib/model";
+import type { Workout, WorkoutExercise } from "@tyaga-app/core/lib/model";
+import type { LiveState } from "@tyaga-app/core/lib/liveRoom";
 import { validLiveState } from "../server/LiveRoomService";
 import {
   LIVE_HEARTBEAT_MS,
@@ -11,7 +11,7 @@ import {
   LiveStateBuilder,
   RoomCode,
   RoomLink,
-} from "../src/domain/LiveSession";
+} from "@tyaga-app/core/domain/LiveSession";
 
 const nameOf = (entry: WorkoutExercise) => entry.displayNameSnapshot ?? entry.exerciseId;
 const NOW = Date.parse("2026-11-11T10:00:00Z");

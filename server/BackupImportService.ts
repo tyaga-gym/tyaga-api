@@ -1,7 +1,7 @@
 import { MachineRepository } from "./MachineRepository";
 import { validMachine } from "./validation";
-import type { Exercise } from "../src/lib/types";
-import { exerciseById } from "../src/lib/model";
+import type { Exercise } from "@tyaga-app/core/lib/types";
+import { exerciseById } from "@tyaga-app/core/lib/model";
 import { ProductRepository } from "./ProductRepository";
 import { ExerciseRepository } from "./ExerciseRepository";
 import { PersonalExerciseFactory, digest } from "./PersonalExerciseFactory";

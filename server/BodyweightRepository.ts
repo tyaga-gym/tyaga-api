@@ -1,8 +1,8 @@
 import {
   BodyweightDocument,
   type WeightDocument,
-} from "../src/domain/BodyweightDocument";
-import { localDate } from "../src/lib/calendar";
+} from "@tyaga-app/core/domain/BodyweightDocument";
+import { localDate } from "@tyaga-app/core/lib/calendar";
 import { AuthError } from "./AccountService";
 import { InputError, object, str, num } from "./validation";
 type Row = {

@@ -1,6 +1,6 @@
 import { InputError, object, str, num, parseRequestJson } from "./validation";
 import { extractSessionToken, readTextLimited, withD1Retry } from "./http";
-import type { AccountProfile, SessionDevice } from "../src/lib/account";
+import type { AccountProfile, SessionDevice } from "@tyaga-app/core/lib/account";
 
 type AccountRow = {
   id: string; platform_id: string; email: string; display_name: string;
@@ -284,22 +284,17 @@ export class AccountService {
       // Удаляем sync_versions после всех таблиц с триггерами, чтобы AFTER DELETE не оставлял tombstones.
       this.db.prepare("DELETE FROM sync_versions WHERE owner_id = ?").bind(ownerId),
       this.db.prepare("DELETE FROM exercise_user_overrides WHERE user_id = ?").bind(accountId),
+      this.db.prepare("DELETE FROM exercise_hitl_votes WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM agent_telemetry_logs WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM nutrition_profiles WHERE user_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM user_preferences WHERE user_id = ?").bind(accountId),
+      this.db
+        .prepare("DELETE FROM shared_program_members WHERE account_id = ? OR program_id IN (SELECT id FROM shared_programs WHERE owner_id = ?)")
+        .bind(accountId, accountId),
+      this.db.prepare("DELETE FROM shared_programs WHERE owner_id = ?").bind(accountId),
       this.db.prepare("DELETE FROM auth_limits WHERE platform_id IN (?, ?, ?)").bind(ownerId, `live_join:${accountId}`, `social:${accountId}`),
       this.db.prepare("DELETE FROM accounts WHERE id = ?").bind(accountId),
     ]);
-    try {
-      await this.db.batch([
-        this.db
-          .prepare("DELETE FROM shared_program_members WHERE account_id = ? OR program_id IN (SELECT id FROM shared_programs WHERE owner_id = ?)")
-          .bind(accountId, accountId),
-        this.db.prepare("DELETE FROM shared_programs WHERE owner_id = ?").bind(accountId),
-      ]);
-    } catch {
-      // Таблицы shared_programs создаются лениво при первом обращении.
-    }
     return this.reply({ deleted: true }, request, "");
   }
   async handle(request: Request, rawBody?: string): Promise<Response | null> {
@@ -317,7 +312,11 @@ export class AccountService {
       return this.reply({ loggedOut: true }, request, "");
     }
     if (path === "/api/auth/account" && request.method === "DELETE") {
-      return this.deleteAccount(request, rawBody);
+      const response = await this.deleteAccount(request, rawBody);
+      const headers = new Headers(response.headers);
+      headers.set("Deprecation", "true");
+      headers.set("Link", '</api/account>; rel="successor-version"');
+      return new Response(response.body, { status: response.status, headers });
     }
     if (path === "/api/auth/session" && request.method === "GET") {
       const registered = !!(await this.account());
@@ -348,15 +347,24 @@ export class AccountService {
       const current = await this.require(request);
       const targetId = str(decodeURIComponent(path.slice("/api/auth/sessions/".length)), 64, 1);
       const currentHash = await hash(this.token(request)!);
-      const rows = (await this.db.prepare(
-        "SELECT token_hash, id FROM sessions WHERE account_id = ? AND expires_at > ?",
-      ).bind(current.id, Date.now()).all<{ token_hash: string; id: string | null }>()).results;
-      let matchedHash: string | null = null;
-      for (const r of rows) {
-        const sid = r.id || (await this.sessionIdFor(r.token_hash));
-        if (sid === targetId) {
-          matchedHash = r.token_hash;
-          break;
+      const matched = await this.db
+        .prepare("SELECT token_hash FROM sessions WHERE account_id = ? AND expires_at > ? AND id = ? LIMIT 1")
+        .bind(current.id, Date.now(), targetId)
+        .first<{ token_hash: string }>();
+      let matchedHash: string | null = matched?.token_hash ?? null;
+      if (!matchedHash) {
+        // Legacy rows created before migration 0013 may have NULL id.
+        const legacy = (
+          await this.db
+            .prepare("SELECT token_hash FROM sessions WHERE account_id = ? AND expires_at > ? AND id IS NULL")
+            .bind(current.id, Date.now())
+            .all<{ token_hash: string }>()
+        ).results;
+        for (const r of legacy) {
+          if ((await this.sessionIdFor(r.token_hash)) === targetId) {
+            matchedHash = r.token_hash;
+            break;
+          }
         }
       }
       if (!matchedHash) return this.reply({ error: "Сессия не найдена" }, request, undefined, 404);

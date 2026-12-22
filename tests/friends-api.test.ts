@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { makeWorkout } from "../src/lib/model";
-import type { FriendsData } from "../src/domain/FriendsService";
+import { makeWorkout } from "@tyaga-app/core/lib/model";
+import type { FriendsData } from "@tyaga-app/core/domain/FriendsService";
 
 test("real friends: mutual consent, private summaries, expiring presence, idempotent kudos and revocation", async () => {
   const mf = new Miniflare(
@@ -45,10 +45,10 @@ test("real friends: mutual consent, private summaries, expiring presence, idempo
     return (await r.json()) as FriendsData;
   };
   try {
-    for (const file of (await readdir("drizzle"))
+    for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle"))
       .filter((p) => p.endsWith(".sql"))
       .sort())
-      for (const statement of (await readFile("drizzle/" + file, "utf8"))
+      for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8"))
         .split("--> statement-breakpoint")
         .filter((s) => s.trim()))
         await db.prepare(statement.trim()).run();

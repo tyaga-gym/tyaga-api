@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import initSqlJs from "sql.js";
-import { LocalD1 } from "../../src/device/LocalD1";
+import { LocalD1 } from "./LocalD1";
 import { handleApi, type Env } from "../../server/index";
 export async function setup() {
   const SQL = await initSqlJs(),
     db = new SQL.Database();
   db.exec("PRAGMA foreign_keys=ON");
-  for (const file of (await readdir("drizzle"))
+  for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle"))
     .filter((f) => f.endsWith(".sql"))
     .sort())
-    db.exec(await readFile("drizzle/" + file, "utf8"));
+    db.exec(await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8"));
   const cookies = new Map<string, string>();
   const ids = new Map<string, string>();
   const env = { DB: new LocalD1(db) } as unknown as Env;

@@ -1,7 +1,7 @@
 import { MachineRepository } from "./MachineRepository";
 import { validMachine } from "./validation";
 import { ChallengeRepository } from "./ChallengeRepository";
-import { DEFAULT_SETTINGS, type Workout } from "../src/lib/model";
+import { DEFAULT_SETTINGS, type Workout } from "@tyaga-app/core/lib/model";
 import {
   validWorkout,
   validSettings,
@@ -20,9 +20,9 @@ import { PersonalExerciseFactory } from "./PersonalExerciseFactory";
 import { HistoryImportService } from "./HistoryImportService";
 import { ImportReceiptService } from "./ImportReceiptService";
 import { BackupImportService } from "./BackupImportService";
-import { exerciseById } from "../src/lib/model";
+import { exerciseById } from "@tyaga-app/core/lib/model";
 import { AccountService, AuthError } from "./AccountService";
-import type { AccountProfile } from "../src/lib/account";
+import type { AccountProfile } from "@tyaga-app/core/lib/account";
 import { FriendsRepository } from "./FriendsRepository";
 import { SharedProgramRepository } from "./SharedProgramRepository";
 import { MeetupRepository } from "./MeetupRepository";
@@ -33,17 +33,9 @@ import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
 import { handleRestPush } from "./RestPushRoutes";
 import { BodyTooLargeError, json, readTextLimited, storageUnavailable } from "./http";
-export interface Env {
-  DB: D1Database;
-  ASSETS: Fetcher;
-  AI?: Ai;
-  REST_TIMER_DO?: DurableObjectNamespace;
-  VAPID_SUBJECT?: string;
-  OPENAI_API_KEY?: string;
-  OPENAI_BASE_URL?: string;
-  OPENAI_MODEL?: string;
-  onSessionToken?: (token: string) => void;
-}
+import { type Env, resolveVerifierMode } from "./env";
+import { errorName, logEvent } from "./logger";
+export type { Env };
 const MAX_BODY_BYTES = 500_000;
 type WorkoutRow = { payload: string; revision: number; updated_at: string };
 const fromRow = (row: WorkoutRow): Workout => ({
@@ -54,40 +46,71 @@ const fromRow = (row: WorkoutRow): Workout => ({
 
 export async function handleApi(request: Request, env: Env, preReadBody?: string) {
   const url = new URL(request.url);
+  const reqId = request.headers.get("X-Request-Id") ?? crypto.randomUUID();
+  const startedAt = Date.now();
+  const withReqId = (res: Response) => {
+    const out = new Response(res.body, res);
+    out.headers.set("X-Request-Id", reqId);
+    return out;
+  };
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204 });
   }
+  if (url.pathname === "/api/health" && request.method === "GET") {
+    return withReqId(json({ ok: true, env: env.APP_ENV ?? "local" }));
+  }
+  if (url.pathname === "/api/health/deps" && request.method === "GET") {
+    try {
+      await env.DB.prepare("SELECT 1 AS ok").first();
+      return withReqId(
+        json({ ok: true, db: "ok", verifierMode: resolveVerifierMode(env) }),
+      );
+    } catch (error) {
+      logEvent({ level: "error", event: "health_db_failed", reqId, errName: errorName(error) });
+      return withReqId(
+        json({ ok: false, db: "unavailable", verifierMode: resolveVerifierMode(env) }, 503),
+      );
+    }
+  }
   const userId = request.headers.get("oai-authenticated-user-id");
   if (!userId)
-    return json(
+    return withReqId(json(
       { error: "Войдите в аккаунт, чтобы сохранить тренировки." },
       401,
-    );
+    ));
   if (!["GET", "HEAD"].includes(request.method)) {
     const origin = request.headers.get("Origin");
     if (!origin || origin !== url.origin)
-      return json({ error: "Недопустимый источник запроса" }, 403);
+      return withReqId(json({ error: "Недопустимый источник запроса" }, 403));
     const mediaType = request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
     if (mediaType !== "application/json")
-      return json({ error: "Требуется JSON" }, 415);
+      return withReqId(json({ error: "Требуется JSON" }, 415));
   }
   const readJson = () => readBody(request, preReadBody);
   try {
     const card = url.pathname.match(/^\/api\/profiles\/([a-f0-9-]{36})$/i);
-    if (card && request.method === "GET") return json(await FriendsRepository.publicCard(env.DB, card[1]));
+    if (card && request.method === "GET") return withReqId(json(await FriendsRepository.publicCard(env.DB, card[1])));
     const accounts = new AccountService(env.DB, userId, env.onSessionToken);
     const authResponse = await accounts.handle(request, preReadBody);
-    if (authResponse) return authResponse;
+    if (authResponse) return withReqId(authResponse);
     // Skip Set-Cookie sliding refresh on /api/exercises so SW catalog cache never stores session tokens.
     const activeAccount = await accounts.require(request, { refreshCookie: url.pathname !== "/api/exercises" });
     const response = await handleAuthorizedApi(request, env, url, userId, activeAccount, readJson);
-    return accounts.withRefreshedSession(request, response);
+    return withReqId(accounts.withRefreshedSession(request, response));
   } catch (error) {
-    if (error instanceof BodyTooLargeError) return json({ error: error.message }, 413);
-    if (error instanceof AuthError) return json({ error: error.message }, error.status);
-    if (error instanceof InputError) return json({ error: error.message }, 400);
-    if (error instanceof URIError) return json({ error: "Некорректный адрес" }, 400);
-    return storageUnavailable(error);
+    if (error instanceof BodyTooLargeError) return withReqId(json({ error: error.message }, 413));
+    if (error instanceof AuthError) return withReqId(json({ error: error.message }, error.status));
+    if (error instanceof InputError) return withReqId(json({ error: error.message }, 400));
+    if (error instanceof URIError) return withReqId(json({ error: "Некорректный адрес" }, 400));
+    logEvent({
+      level: "error",
+      event: "api_unhandled_error",
+      reqId,
+      errName: errorName(error),
+      durationMs: Date.now() - startedAt,
+      meta: { method: request.method },
+    });
+    return withReqId(storageUnavailable(error));
   }
 }
 

@@ -1,12 +1,12 @@
 import { AuthError } from "./AccountService";
 import { InputError, object, str, num } from "./validation";
-import type { AccountProfile } from "../src/lib/account";
-import { localDate, addCalendarDays, weekStart } from "../src/lib/calendar";
+import type { AccountProfile } from "@tyaga-app/core/lib/account";
+import { localDate, addCalendarDays, weekStart } from "@tyaga-app/core/lib/calendar";
 import {
   TeamChallengeProgress,
   type TeamChallenge,
   type ChallengeParticipant,
-} from "../src/domain/TeamChallenge";
+} from "@tyaga-app/core/domain/TeamChallenge";
 type Row = {
   id: string;
   host_id: string;

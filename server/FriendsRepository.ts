@@ -1,4 +1,4 @@
-import type { AccountProfile } from "../src/lib/account";
+import type { AccountProfile } from "@tyaga-app/core/lib/account";
 import {
   FriendsService,
   type Athlete,
@@ -9,8 +9,8 @@ import {
   type ProfileCard,
   type ProfilePrivacy,
   type LiveFriends,
-} from "../src/domain/FriendsService";
-import type { Workout } from "../src/lib/types";
+} from "@tyaga-app/core/domain/FriendsService";
+import type { Workout } from "@tyaga-app/core/lib/types";
 import { AuthError } from "./AccountService";
 import { InputError, str, num } from "./validation";
 

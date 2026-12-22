@@ -7,12 +7,12 @@ import {
   WgerExerciseAdapter,
   WGER_ZONES,
   type WgerSnapshot,
-} from "../src/domain/WgerExercise";
-import type { Exercise } from "../src/lib/types";
-import { normalizeSearch } from "../src/lib/search";
-import { ExerciseSearchRank } from "../src/domain/ExerciseSearchRank";
-import type { WgerRecord } from "../src/domain/WgerExercise";
-import { EXERCISES } from "../src/lib/catalog";
+} from "@tyaga-app/core/domain/WgerExercise";
+import type { Exercise } from "@tyaga-app/core/lib/types";
+import { normalizeSearch } from "@tyaga-app/core/lib/search";
+import { ExerciseSearchRank } from "@tyaga-app/core/domain/ExerciseSearchRank";
+import type { WgerRecord } from "@tyaga-app/core/domain/WgerExercise";
+import { EXERCISES } from "@tyaga-app/core/lib/catalog";
 
 const snapshot = data as WgerSnapshot;
 /** Названия основных движений приложения: по ним в чужом каталоге находятся «базовые» упражнения. */

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { validRoutine, validWorkout } from "../server/validation";
-import { adaptiveDays, adaptiveRoutine, type AdaptiveVariant } from "../src/domain/AdaptiveTemplates";
-import { LaidDupPlan } from "../src/domain/LaidDupPlan";
-import { TrainingCalendar } from "../src/domain/TrainingCalendar";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { addCalendarDays } from "../src/lib/calendar";
-import type { Routine } from "../src/lib/types";
+import { adaptiveDays, adaptiveRoutine, type AdaptiveVariant } from "@tyaga-app/core/domain/AdaptiveTemplates";
+import { LaidDupPlan } from "@tyaga-app/core/domain/LaidDupPlan";
+import { TrainingCalendar } from "@tyaga-app/core/domain/TrainingCalendar";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { addCalendarDays } from "@tyaga-app/core/lib/calendar";
+import type { Routine } from "@tyaga-app/core/lib/types";
 
 const start = "2025-12-29";
 const create = (variant: AdaptiveVariant, extras = true, schedule = true) => adaptiveDays(variant, extras)
@@ -88,7 +88,7 @@ test("Classic: rolling rest days, move, completion, skip and reset across year a
 });
 
 test("dated muscle audit: eight-day schedule, moved slots, no warm-ups or unscheduled templates", async () => {
-  const { HypertrophyAuditEngine } = await import("../src/domain/HypertrophyAuditEngine");
+  const { HypertrophyAuditEngine } = await import("@tyaga-app/core/domain/HypertrophyAuditEngine");
   const engine = new HypertrophyAuditEngine();
   const bench = create("Balanced")[0];
   const r = { ...bench, days: [], eightDayCycle: { start, day: 1 }, exercises: [bench.exercises[0]] };

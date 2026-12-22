@@ -1,7 +1,9 @@
-import { BiomechanicalMuscleAgent } from "../src/domain/BiomechanicalMuscleAgent";
-import { BiomechanicalVerifier } from "../src/domain/BiomechanicalVerifier";
-import { KinematicMuscleSolver } from "../src/domain/KinematicMuscleSolver";
+import { BiomechanicalMuscleAgent } from "@tyaga-app/core/domain/BiomechanicalMuscleAgent";
+import { BiomechanicalVerifier } from "@tyaga-app/core/domain/BiomechanicalVerifier";
+import { KinematicMuscleSolver } from "@tyaga-app/core/domain/KinematicMuscleSolver";
 import { InputError, object } from "./validation";
+import { errorName, logEvent } from "./logger";
+import { RattleVerifierClient, type VerifierMode } from "./rattleVerifier";
 import {
   SOLVER_VERSION_V4,
   TYAGA_V4_JSON_SCHEMA,
@@ -12,7 +14,7 @@ import {
   type JointActionKey,
   type KinematicDescriptor,
   type SolverOutput,
-} from "../src/domain/KinematicTypesV4";
+} from "@tyaga-app/core/domain/KinematicTypesV4";
 
 export interface AgentProviderEnv {
   AI?: {
@@ -21,6 +23,8 @@ export interface AgentProviderEnv {
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
+  VERIFIER_MODE?: VerifierMode;
+  RATTLE_VERIFIER_URL?: string;
 }
 
 const WORKERS_AI_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -79,26 +83,141 @@ function normalizeAlias(text: string, brandHint?: string): string {
     .slice(0, 140);
 }
 
+const ALLOWED_GEOMETRY_RANGES: Readonly<Record<string, readonly [number, number]>> = {
+  benchAngleDeg: [-30, 90],
+  shoulderPlaneDeg: [0, 90],
+  torsoAngleDeg: [0, 90],
+  shoulderFlexionDeg: [-45, 180],
+  hipFlexionDeg: [0, 140],
+  kneeFlexionDeg: [0, 145],
+};
+const ALLOWED_FOREARM_ROTATIONS = new Set(["supinated", "neutral", "pronated"]);
+const ALLOWED_STANCE_HEIGHTS = new Set(["low", "mid", "high"]);
+const ALLOWED_STANCE_WIDTHS = new Set(["narrow", "shoulder", "wide"]);
+const ALLOWED_SUPPORT_TYPES = new Set([
+  "machine_guided",
+  "chest_or_back_supported",
+  "lying",
+  "seated_unsupported",
+  "free_standing",
+]);
+const ALLOWED_LOAD_VECTORS = new Set(["gravity_vertical", "cable_aligned", "lever_arc", "cam_variable"]);
+const ALLOWED_PEAK_TORQUE = new Set(["lengthened", "mid", "shortened", "flat"]);
+const ALLOWED_LATERALITY = new Set(["bilateral", "unilateral"]);
+const ALLOWED_IMPLEMENTS = new Set([
+  "barbell",
+  "ez_bar",
+  "dumbbell",
+  "cable",
+  "machine",
+  "bodyweight",
+  "trap_bar",
+  "belt",
+]);
+const ALLOWED_ROMS = new Set(["full", "lengthened_partial", "shortened_partial"]);
+const ALLOWED_ACTION_KEYS = new Set<string>([
+  "shoulder_horizontal_adduction",
+  "shoulder_flexion",
+  "shoulder_extension_sagittal",
+  "shoulder_adduction_frontal",
+  "shoulder_abduction",
+  "shoulder_horizontal_abduction",
+  "shoulder_external_rotation",
+  "scapular_retraction",
+  "scapular_elevation",
+  "elbow_flexion",
+  "elbow_extension",
+  "hip_extension",
+  "hip_abduction",
+  "knee_extension",
+  "knee_flexion",
+  "ankle_plantarflexion",
+  "trunk_flexion",
+  "trunk_anti_extension",
+  "trunk_rotation",
+  "spinal_isometric_extension",
+]);
+const MAX_IMAGE_DATA_URL_LEN = 350_000;
+
 function validateDescriptorInput(raw: unknown): KinematicDescriptor {
   const d = object(raw);
-  const actions = object(d.actions);
-  const geometry = object(d.geometry);
-  const profile = object(d.profile);
-  for (const val of Object.values(actions)) {
-    if (val !== undefined && (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1)) {
+  const rawActions = object(d.actions);
+  const rawGeometry = object(d.geometry);
+  const rawProfile = object(d.profile);
+  const actions: KinematicDescriptor["actions"] = {};
+  for (const [key, val] of Object.entries(rawActions)) {
+    if (val === undefined) continue;
+    if (!ALLOWED_ACTION_KEYS.has(key)) throw new InputError(`Неизвестное суставное действие: ${key}`);
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
       throw new InputError("Некорректные веса суставных действий");
     }
+    actions[key as JointActionKey] = val;
   }
-  for (const k of ["benchAngleDeg", "shoulderPlaneDeg", "torsoAngleDeg", "shoulderFlexionDeg", "hipFlexionDeg", "kneeFlexionDeg"]) {
-    const v = geometry[k];
-    if (typeof v !== "number" || !Number.isFinite(v)) {
+  for (const [k, [min, max]] of Object.entries(ALLOWED_GEOMETRY_RANGES)) {
+    const v = rawGeometry[k];
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) {
       throw new InputError(`Некорректный параметр геометрии: ${k}`);
     }
   }
-  if (typeof profile.supportType !== "string" || typeof profile.implement !== "string") {
+  if (
+    typeof rawGeometry.forearmRotation !== "string" ||
+    !ALLOWED_FOREARM_ROTATIONS.has(rawGeometry.forearmRotation) ||
+    typeof rawGeometry.stanceFootHeight !== "string" ||
+    !ALLOWED_STANCE_HEIGHTS.has(rawGeometry.stanceFootHeight) ||
+    typeof rawGeometry.stanceWidth !== "string" ||
+    !ALLOWED_STANCE_WIDTHS.has(rawGeometry.stanceWidth)
+  ) {
+    throw new InputError("Некорректные дискретные параметры геометрии");
+  }
+  if (
+    typeof rawProfile.supportType !== "string" ||
+    !ALLOWED_SUPPORT_TYPES.has(rawProfile.supportType) ||
+    typeof rawProfile.loadVector !== "string" ||
+    !ALLOWED_LOAD_VECTORS.has(rawProfile.loadVector) ||
+    typeof rawProfile.peakTorqueZone !== "string" ||
+    !ALLOWED_PEAK_TORQUE.has(rawProfile.peakTorqueZone) ||
+    typeof rawProfile.laterality !== "string" ||
+    !ALLOWED_LATERALITY.has(rawProfile.laterality) ||
+    typeof rawProfile.implement !== "string" ||
+    !ALLOWED_IMPLEMENTS.has(rawProfile.implement) ||
+    typeof rawProfile.rom !== "string" ||
+    !ALLOWED_ROMS.has(rawProfile.rom)
+  ) {
     throw new InputError("Некорректный профиль опоры или снаряда");
   }
-  return d as unknown as KinematicDescriptor;
+  return {
+    actions,
+    geometry: {
+      benchAngleDeg: rawGeometry.benchAngleDeg as number,
+      shoulderPlaneDeg: rawGeometry.shoulderPlaneDeg as number,
+      torsoAngleDeg: rawGeometry.torsoAngleDeg as number,
+      shoulderFlexionDeg: rawGeometry.shoulderFlexionDeg as number,
+      hipFlexionDeg: rawGeometry.hipFlexionDeg as number,
+      kneeFlexionDeg: rawGeometry.kneeFlexionDeg as number,
+      forearmRotation: rawGeometry.forearmRotation as KinematicDescriptor["geometry"]["forearmRotation"],
+      stanceFootHeight: rawGeometry.stanceFootHeight as KinematicDescriptor["geometry"]["stanceFootHeight"],
+      stanceWidth: rawGeometry.stanceWidth as KinematicDescriptor["geometry"]["stanceWidth"],
+    },
+    profile: {
+      supportType: rawProfile.supportType as KinematicDescriptor["profile"]["supportType"],
+      loadVector: rawProfile.loadVector as KinematicDescriptor["profile"]["loadVector"],
+      peakTorqueZone: rawProfile.peakTorqueZone as KinematicDescriptor["profile"]["peakTorqueZone"],
+      laterality: rawProfile.laterality as KinematicDescriptor["profile"]["laterality"],
+      implement: rawProfile.implement as KinematicDescriptor["profile"]["implement"],
+      rom: rawProfile.rom as KinematicDescriptor["profile"]["rom"],
+    },
+  };
+}
+
+function sanitizeImageDataUrl(imageBase64?: string): string | undefined {
+  if (!imageBase64) return undefined;
+  if (imageBase64.length > MAX_IMAGE_DATA_URL_LEN) {
+    throw new InputError("Слишком большое изображение");
+  }
+  if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(imageBase64)) {
+    throw new InputError("Поддерживаются только изображения PNG, JPEG или WebP");
+  }
+  return imageBase64;
 }
 
 type ExtractionBundle = {
@@ -119,11 +238,16 @@ export class BiomechanicsAgentService {
   private readonly solver = new KinematicMuscleSolver();
   private readonly verifier = new BiomechanicalVerifier();
   private readonly agent = new BiomechanicalMuscleAgent(this.solver, this.verifier);
+  private readonly rattleClient: RattleVerifierClient | null;
 
   constructor(db: D1Database, userId: string, providerEnv: AgentProviderEnv = {}) {
     this.db = db;
     this.userId = userId;
     this.providerEnv = providerEnv;
+    this.rattleClient =
+      providerEnv.RATTLE_VERIFIER_URL && providerEnv.VERIFIER_MODE && providerEnv.VERIFIER_MODE !== "off"
+        ? new RattleVerifierClient(providerEnv.RATTLE_VERIFIER_URL, providerEnv.VERIFIER_MODE)
+        : null;
   }
 
   async resolve(req: AgentResolveRequest): Promise<AgentResolveResponse> {
@@ -132,16 +256,19 @@ export class BiomechanicsAgentService {
     if (!queryText) {
       throw new Error("Опиши упражнение или тренажёр для анализа");
     }
+    const imageBase64 = sanitizeImageDataUrl(req.imageBase64);
+    const normalizedReq = { ...req, queryText, imageBase64 };
 
-    const alias = normalizeAlias(queryText, req.machineBrandHint);
+    const alias = normalizeAlias(queryText, normalizedReq.machineBrandHint);
 
     // 1. Tier 1: Проверка кэша D1 (если нет фото — текстовый поиск по алиасу/слагу)
-    if (!req.imageBase64) {
+    if (!imageBase64) {
       const cached = await this.lookupD1(alias);
       if (cached) {
-        const desc = KinematicMuscleSolver.applyExecutionProfile(cached.descriptor, req.executionProfile);
+        const desc = KinematicMuscleSolver.applyExecutionProfile(cached.descriptor, normalizedReq.executionProfile);
         const raw = this.solver.solveKinematics(desc);
         const ver = this.verifier.verifyAndCorrect(desc, raw);
+        void this.rattleClient?.compareShadow(desc, raw, ver.correctedResult);
         return {
           canonicalSlug: cached.canonicalSlug,
           displayName: cached.displayName,
@@ -160,24 +287,24 @@ export class BiomechanicsAgentService {
 
     // 2. Tier 2A: Онлайн LLM/VLM через OpenAI-совместимый Structured Output (если задан ключ)
     if (this.providerEnv.OPENAI_API_KEY) {
-      const llmRes = await this.tryLlmExtraction(queryText, req, t0);
+      const llmRes = await this.tryLlmExtraction(queryText, normalizedReq, t0);
       if (llmRes) {
-        await this.persistCache(alias, req.machineBrandHint, llmRes.response, llmRes.baseDescriptor, llmRes.baseSolved);
+        await this.persistCache(alias, normalizedReq.machineBrandHint, llmRes.response, llmRes.baseDescriptor, llmRes.baseSolved);
         return llmRes.response;
       }
     }
 
     // 2. Tier 2B: Встроенный Cloudflare Workers AI (env.AI — бесплатно, без сторонних ключей!)
     if (this.providerEnv.AI) {
-      const cfRes = await this.tryWorkersAiExtraction(queryText, req, t0);
+      const cfRes = await this.tryWorkersAiExtraction(queryText, normalizedReq, t0);
       if (cfRes) {
-        await this.persistCache(alias, req.machineBrandHint, cfRes.response, cfRes.baseDescriptor, cfRes.baseSolved);
+        await this.persistCache(alias, normalizedReq.machineBrandHint, cfRes.response, cfRes.baseDescriptor, cfRes.baseSolved);
         return cfRes.response;
       }
     }
 
     // 3. Tier 0 / Tier 4: Детерминированный оффлайн RU/EN NLP + Solver + Verifier
-    const offline = this.agent.resolveOffline({ ...req, queryText });
+    const offline = this.agent.resolveOffline(normalizedReq);
     return { ...offline, latencyMs: Date.now() - t0 };
   }
 
@@ -212,16 +339,6 @@ export class BiomechanicsAgentService {
       body.proposedDescriptor !== undefined ? validateDescriptorInput(body.proposedDescriptor) : undefined;
     const now = Date.now();
     try {
-      await this.db
-        .prepare(
-          `CREATE TABLE IF NOT EXISTS exercise_hitl_votes (
-             user_id TEXT NOT NULL,
-             canonical_slug TEXT NOT NULL,
-             created_at INTEGER NOT NULL,
-             PRIMARY KEY (user_id, canonical_slug)
-           )`,
-        )
-        .run();
       const voteRes = await this.db
         .prepare(
           `INSERT INTO exercise_hitl_votes (user_id, canonical_slug, created_at)
@@ -264,8 +381,8 @@ export class BiomechanicsAgentService {
           .bind(body.canonicalSlug, JSON.stringify(proposed), now)
           .run();
       }
-    } catch {
-      // Таблица может быть не инициализирована в изолированном тестовом D1
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_feedback_skipped", errName: errorName(error) });
     }
     return { ok: true, consensusCount: 1, status: "open" as const };
   }
@@ -297,7 +414,8 @@ export class BiomechanicsAgentService {
           updatedAt: r.updated_at,
         })),
       };
-    } catch {
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_sync_catalog_failed", errName: errorName(error) });
       return { solverVersion: SOLVER_VERSION_V4, items: [] };
     }
   }
@@ -335,7 +453,8 @@ export class BiomechanicsAgentService {
         descriptor: JSON.parse(row.descriptor_json) as KinematicDescriptor,
         confidence: row.confidence,
       };
-    } catch {
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_cache_lookup_failed", errName: errorName(error) });
       return null;
     }
   }
@@ -382,8 +501,8 @@ export class BiomechanicsAgentService {
         )
         .bind(alias, res.canonicalSlug, brandHint ?? null, now)
         .run();
-    } catch {
-      // Не ломаем ответ клиенту при ошибке записи в кэш
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_cache_persist_failed", errName: errorName(error) });
     }
   }
 
@@ -499,7 +618,8 @@ export class BiomechanicsAgentService {
         }
       }
       return null;
-    } catch {
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_cache_lookup_failed", errName: errorName(error) });
       return null;
     }
   }
@@ -609,7 +729,8 @@ export class BiomechanicsAgentService {
         }
       }
       return null;
-    } catch {
+    } catch (error) {
+      logEvent({ level: "warn", event: "biomech_cache_lookup_failed", errName: errorName(error) });
       return null;
     }
   }

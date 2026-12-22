@@ -1,4 +1,4 @@
-import type { MachineInstance } from "../src/lib/types";
+import type { MachineInstance } from "@tyaga-app/core/lib/types";
 import { InputError } from "./validation";
 
 export class MachineRepository {

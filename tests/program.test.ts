@@ -5,10 +5,10 @@ import {
   makeExerciseEntry,
   muscleLoad,
   DEFAULT_SETTINGS,
-} from "../src/lib/model";
-import { TrainingProgram, DELOAD_CYCLE } from "../src/domain/TrainingProgram";
+} from "@tyaga-app/core/lib/model";
+import { TrainingProgram, DELOAD_CYCLE } from "@tyaga-app/core/domain/TrainingProgram";
 import { validRoutine } from "../server/validation";
-import type { Workout } from "../src/lib/types";
+import type { Workout } from "@tyaga-app/core/lib/types";
 
 const TZ = "Europe/Saratov";
 const WEEK0 = "2026-01-05"; // понедельник

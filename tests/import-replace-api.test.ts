@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createHash } from "node:crypto";
-import type { Exercise, Workout } from "../src/lib/types";
+import type { Exercise, Workout } from "@tyaga-app/core/lib/types";
 
 type ImportResponse = { imported: number; skipped: number; replaced: number; kept: number; runId: string; addedIds: string[]; workouts: Workout[]; exercises: Exercise[]; exerciseIdMap: Record<string, string> };
 type SyncDoc = { kind: string; id: string; versionAt: string; deleted: boolean; row: Record<string, string | number> };
@@ -26,8 +26,8 @@ async function sandbox() {
     }),
   );
   const db = await mf.getD1Database("DB");
-  for (const file of (await readdir("drizzle")).filter((p) => p.endsWith(".sql")).sort())
-    for (const statement of (await readFile("drizzle/" + file, "utf8"))
+  for (const file of (await readdir("node_modules/@tyaga-app/core/drizzle")).filter((p) => p.endsWith(".sql")).sort())
+    for (const statement of (await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8"))
       .split("--> statement-breakpoint")
       .filter((s) => s.trim()))
       await db.prepare(statement.trim()).run();

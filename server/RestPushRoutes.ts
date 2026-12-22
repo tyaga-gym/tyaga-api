@@ -1,5 +1,5 @@
 import { json } from "./http";
-import type { Env } from "./index";
+import type { Env } from "./env";
 import { num, object, str } from "./validation";
 import { WebPushService } from "./WebPushService";
 

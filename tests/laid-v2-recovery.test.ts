@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LaidDupPlan } from "../src/domain/LaidDupPlan";
-import { v2RecoveryReview } from "../src/domain/LaidV2Recovery";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
+import { LaidDupPlan } from "@tyaga-app/core/domain/LaidDupPlan";
+import { v2RecoveryReview } from "@tyaga-app/core/domain/LaidV2Recovery";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
 import { validRoutine } from "../server/validation";
-import type { Routine, Workout } from "../src/lib/types";
+import type { Routine, Workout } from "@tyaga-app/core/lib/types";
 
 const cycle = LaidDupPlan.routines({ version: "v2", extras: true, light: true, startMonday: "2026-10-26",
   maxes: { bench: 108, squat: 135, ohp: 54, deadlift: 162 } });

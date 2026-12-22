@@ -7,8 +7,8 @@ import {
   DEFAULT_SETTINGS,
   type Workout,
   type Settings,
-} from "../src/lib/model";
-import { muscleLoad, volume, workingSets } from "../src/lib/model";
+} from "@tyaga-app/core/lib/model";
+import { muscleLoad, volume, workingSets } from "@tyaga-app/core/lib/model";
 
 async function sandbox(
   beforeUpgrade?: (
@@ -23,11 +23,11 @@ async function sandbox(
     cf: false,
   }));
   const db = await mf.getD1Database("DB");
-  const migrations = (await readdir("drizzle"))
+  const migrations = (await readdir("node_modules/@tyaga-app/core/drizzle"))
     .filter((p) => p.endsWith(".sql"))
     .sort();
   for (const [i, file] of migrations.entries()) {
-    const sql = await readFile("drizzle/" + file, "utf8");
+    const sql = await readFile("node_modules/@tyaga-app/core/drizzle/" + file, "utf8");
     for (const statement of sql
       .split("--> statement-breakpoint")
       .filter((s) => s.trim()))

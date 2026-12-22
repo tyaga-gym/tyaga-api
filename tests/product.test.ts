@@ -4,7 +4,7 @@ import {
   WGER_PREVIOUS_RU as ru,
   WGER_PREVIOUS_V1 as original,
 } from "../server/wgerCatalog";
-import { CATALOG_V3 } from "../src/data/catalog-v3";
+import { CATALOG_V3 } from "@tyaga-app/core/data/catalog-v3";
 import {
   EXERCISES,
   exerciseCatalog,
@@ -15,14 +15,14 @@ import {
   recordingLabel,
   muscleLoad,
   DEFAULT_SETTINGS,
-} from "../src/lib/model";
+} from "@tyaga-app/core/lib/model";
 import {
   WgerExerciseAdapter,
   type WgerRecord,
-} from "../src/domain/WgerExercise";
-import { TrainingProgram } from "../src/domain/TrainingProgram";
-import { CsvTable, WorkoutImport } from "../src/domain/WorkoutImport";
-import { newDraft, parseDraft } from "../src/lib/draft";
+} from "@tyaga-app/core/domain/WgerExercise";
+import { TrainingProgram } from "@tyaga-app/core/domain/TrainingProgram";
+import { CsvTable, WorkoutImport } from "@tyaga-app/core/domain/WorkoutImport";
+import { newDraft, parseDraft } from "@tyaga-app/core/lib/draft";
 const importer = new WorkoutImport({
   dateOrder: "dmy",
   weightUnit: "kg",

@@ -1,0 +1,57 @@
+{
+  "name": "@tyaga-app/api-core",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Tyaga Cloudflare Workers API and embeddable offline handleApi core",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tyaga-app/tyaga-api.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "exports": {
+    "./index": "./server/index.ts",
+    "./env": "./server/env.ts",
+    "./http": "./server/http.ts",
+    "./logger": "./server/logger.ts",
+    "./rattleVerifier": "./server/rattleVerifier.ts"
+  },
+  "files": [
+    "server",
+    "openapi.yaml",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build-worker.mjs",
+    "typecheck": "tsc --noEmit",
+    "typecheck:tests": "tsc -p tsconfig.test.json --noEmit",
+    "lint": "eslint . --max-warnings=0",
+    "pretest": "node scripts/build-worker.mjs",
+    "test": "tsx --test tests/*.test.ts",
+    "check:deps": "node scripts/check-deps.mjs",
+    "preview:server": "wrangler dev --config wrangler.jsonc --ip 0.0.0.0",
+    "deploy:cloud:check": "wrangler deploy --dry-run --config wrangler.production.jsonc",
+    "deploy:cloud": "wrangler deploy --config wrangler.production.jsonc"
+  },
+  "dependencies": {
+    "@tyaga-app/core": "file:../tyaga-core"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261202.1",
+    "@eslint/js": "10.0.1",
+    "@types/node": "26.6.4",
+    "@types/sql.js": "^1.16.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "globals": "17.15.0",
+    "miniflare": "5.20261201.0-beta",
+    "sql.js": "^1.17.0",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.2",
+    "typescript-eslint": "8.74.0",
+    "wrangler": "4.171.0"
+  }
+}

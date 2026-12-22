@@ -1,5 +1,5 @@
 import { MachineRepository } from "./MachineRepository";
-import type { Exercise, ProductData, Routine } from "../src/lib/types";
+import type { Exercise, ProductData, Routine } from "@tyaga-app/core/lib/types";
 import { InputError } from "./validation";
 
 export class ProductRepository {

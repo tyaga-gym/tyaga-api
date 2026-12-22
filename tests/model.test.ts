@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CATALOG_V3 } from "../src/data/catalog-v3";
+import { CATALOG_V3 } from "@tyaga-app/core/data/catalog-v3";
 import {
   DEFAULT_SETTINGS,
   EXERCISES,
@@ -25,7 +25,7 @@ import {
   recordedLoad,
   type SetEntry,
   type Workout,
-} from "../src/lib/model";
+} from "@tyaga-app/core/lib/model";
 import { validWorkout, validSettings, InputError } from "../server/validation";
 import {
   newDraft,
@@ -33,7 +33,7 @@ import {
   persistDraft,
   elapsedMs,
   checkpointDraft,
-} from "../src/lib/draft";
+} from "@tyaga-app/core/lib/draft";
 const set = (patch: Partial<SetEntry> = {}): SetEntry => ({
   id: crypto.randomUUID(),
   weight: 60,

@@ -20,7 +20,7 @@
 			"binding": "DB",
 			"database_name": "tyaga",
 			"database_id": "ad437b48-4328-40fa-8cad-0c198a8c3587",
-			"migrations_dir": "drizzle"
+			"migrations_dir": "node_modules/@tyaga-app/core/drizzle"
 		}
 	],
 	"durable_objects": {

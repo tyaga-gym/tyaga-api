@@ -1,11 +1,11 @@
-import type { AccountProfile } from "../src/lib/account";
-import { FriendsService } from "../src/domain/FriendsService";
+import type { AccountProfile } from "@tyaga-app/core/lib/account";
+import { FriendsService } from "@tyaga-app/core/domain/FriendsService";
 import type {
   SharedProgram,
   SharedProgramKind,
   SharedProgramMember,
   SharedProgramPayload,
-} from "../src/domain/SharedProgram";
+} from "@tyaga-app/core/domain/SharedProgram";
 import { InputError, str } from "./validation";
 
 type ProgramRow = {
@@ -38,26 +38,7 @@ export class SharedProgramRepository {
   ) {}
 
   private async ensure() {
-    if (this.initialized) return;
-    await this.db.batch([
-      this.db.prepare(`CREATE TABLE IF NOT EXISTS shared_programs (
-        id TEXT PRIMARY KEY,
-        owner_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )`),
-      this.db.prepare(`CREATE TABLE IF NOT EXISTS shared_program_members (
-        program_id TEXT NOT NULL,
-        account_id TEXT NOT NULL,
-        role TEXT NOT NULL,
-        adopted_at TEXT,
-        PRIMARY KEY (program_id, account_id)
-      )`),
-      this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_shared_program_member ON shared_program_members(account_id, program_id)`),
-    ]);
+    // Tables shared_programs and shared_program_members are managed via drizzle/0019_runtime_ddl_cleanup.sql.
     this.initialized = true;
   }
 

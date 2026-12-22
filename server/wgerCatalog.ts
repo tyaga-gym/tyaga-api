@@ -1,5 +1,5 @@
-import fallback from "../data/wger/fallback-snapshots.json";
-import type { WgerSnapshot } from "../src/domain/WgerExercise";
+import fallback from "@tyaga-app/core/catalog-data/wger/fallback-snapshots.json";
+import type { WgerSnapshot } from "@tyaga-app/core/domain/WgerExercise";
 
 type Snapshots = {
   v1: WgerSnapshot;

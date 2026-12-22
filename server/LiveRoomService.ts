@@ -1,4 +1,4 @@
-import { RoomCode } from "../src/domain/LiveSession";
+import { RoomCode } from "@tyaga-app/core/domain/LiveSession";
 import {
   LIVE_EXERCISE_MAX,
   MAX_ROOM_MEMBERS,
@@ -6,7 +6,7 @@ import {
   type LivePhase,
   type LiveRoom,
   type LiveState,
-} from "../src/lib/liveRoom";
+} from "@tyaga-app/core/lib/liveRoom";
 import { AuthError } from "./AccountService";
 import { InputError, num, object, str, utcMilliseconds } from "./validation";
 

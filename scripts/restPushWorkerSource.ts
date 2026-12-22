@@ -144,7 +144,7 @@ async function showRestPush(data) {
 
 function restAction(type, info, until = info.until) {
   return {
-    id: "sw-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8), type,
+    id: "sw-" + Date.now() + "-" + crypto.randomUUID().slice(0, 8), type,
     accountId: info.accountId, workoutId: info.workoutId, until,
     exerciseId: info.exerciseId || undefined, setId: info.setId || undefined, createdAt: Date.now(),
     ...(type === "extend" ? { previousUntil: info.until } : {}),
