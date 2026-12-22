@@ -17,7 +17,8 @@
     "./env": "./server/env.ts",
     "./http": "./server/http.ts",
     "./logger": "./server/logger.ts",
-    "./rattleVerifier": "./server/rattleVerifier.ts"
+    "./rattleVerifier": "./server/rattleVerifier.ts",
+    "./*": "./server/*.ts"
   },
   "files": [
     "server",
