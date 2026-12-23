@@ -1,0 +1,28 @@
+name: Deploy API
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target Cloudflare environment
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+      dry_run:
+        description: Run wrangler deploy --dry-run only
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: tyaga-gym/.github/.github/workflows/cf-deploy.yml@main
+    with:
+      environment: ${{ inputs.environment }}
+      wrangler_config: wrangler.production.jsonc
+      dry_run: ${{ inputs.dry_run }}
+      include_app_assets: true
+    secrets: inherit
