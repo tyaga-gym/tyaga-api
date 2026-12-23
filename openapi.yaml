@@ -71,7 +71,7 @@ paths:
           description: Applied count
   /api/v4/biomechanics/resolve:
     post:
-      summary: Resolve exercise kinematics through D1 cache, LLM/VLM, deterministic solver, and verifier (with optional Rattle sidecar)
+      summary: Resolve exercise kinematics through D1 cache, LLM/VLM, deterministic solver, and authoritative TypeScript verifier (with optional Rust shadow sidecar)
       responses:
         "200":
           description: Verified biomechanical assignment

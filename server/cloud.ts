@@ -65,7 +65,7 @@ async function noteIpFailure(env: Env, request: Request) {
   ).catch(() => {});
 }
 
-async function api(request: Request, env: Env, url: URL) {
+async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext) {
   const auth = sessionToken(request, url);
   let platformId: string | undefined;
   if (auth) {
@@ -121,20 +121,20 @@ async function api(request: Request, env: Env, url: URL) {
     if (auth) headers.set("Cookie", `__Host-tyaga_session=${auth.token}; tyaga_session=${auth.token}`);
     else headers.delete("Cookie");
   }
-  const response = await handleApi(new Request(request.url, { method: request.method, headers }), env, body);
+  const response = await handleApi(new Request(request.url, { method: request.method, headers }), env, body, ctx);
   // 401 — неверные учётные данные; 409 «почта занята» попыткой не считается.
   if (authPost && response.status === 401) await noteIpFailure(env, request);
   return response;
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith("/api/")) return worker.fetch(request, env);
+    if (!url.pathname.startsWith("/api/")) return worker.fetch(request, env, ctx);
     if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
     const origin = request.headers.get("Origin");
     // Gateway lookups happen before handleApi: keep the same JSON and CORS contract on failure.
-    const response = await api(request, env, url).catch(storageUnavailable);
+    const response = await api(request, env, url, ctx).catch(storageUnavailable);
     if (!origin || origin === url.origin) return response;
     return withCors(response, true);
   },

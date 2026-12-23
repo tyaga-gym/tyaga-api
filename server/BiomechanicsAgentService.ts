@@ -3,7 +3,8 @@ import { BiomechanicalVerifier } from "@tyaga-app/core/domain/BiomechanicalVerif
 import { KinematicMuscleSolver } from "@tyaga-app/core/domain/KinematicMuscleSolver";
 import { InputError, object } from "./validation";
 import { errorName, logEvent } from "./logger";
-import { RattleVerifierClient, type VerifierMode } from "./rattleVerifier";
+import { resolveVerifierMode } from "./env";
+import { VerifierClient, type VerifierMode } from "./verifier";
 import {
   SOLVER_VERSION_V4,
   TYAGA_V4_JSON_SCHEMA,
@@ -24,7 +25,7 @@ export interface AgentProviderEnv {
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
   VERIFIER_MODE?: VerifierMode;
-  RATTLE_VERIFIER_URL?: string;
+  VERIFIER_URL?: string;
 }
 
 const WORKERS_AI_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -224,6 +225,8 @@ type ExtractionBundle = {
   response: AgentResolveResponse;
   baseDescriptor: KinematicDescriptor;
   baseSolved: SolverOutput;
+  descriptor: KinematicDescriptor;
+  rawSolved: SolverOutput;
 };
 
 /**
@@ -235,19 +238,42 @@ export class BiomechanicsAgentService {
   private readonly db: D1Database;
   private readonly userId: string;
   private readonly providerEnv: AgentProviderEnv;
+  private readonly executionCtx?: Pick<ExecutionContext, "waitUntil">;
   private readonly solver = new KinematicMuscleSolver();
   private readonly verifier = new BiomechanicalVerifier();
   private readonly agent = new BiomechanicalMuscleAgent(this.solver, this.verifier);
-  private readonly rattleClient: RattleVerifierClient | null;
+  private readonly verifierClient: VerifierClient | null;
 
-  constructor(db: D1Database, userId: string, providerEnv: AgentProviderEnv = {}) {
+  constructor(
+    db: D1Database,
+    userId: string,
+    providerEnv: AgentProviderEnv = {},
+    executionCtx?: Pick<ExecutionContext, "waitUntil">,
+  ) {
     this.db = db;
     this.userId = userId;
     this.providerEnv = providerEnv;
-    this.rattleClient =
-      providerEnv.RATTLE_VERIFIER_URL && providerEnv.VERIFIER_MODE && providerEnv.VERIFIER_MODE !== "off"
-        ? new RattleVerifierClient(providerEnv.RATTLE_VERIFIER_URL, providerEnv.VERIFIER_MODE)
+    this.executionCtx = executionCtx;
+    const mode = resolveVerifierMode(providerEnv);
+    this.verifierClient =
+      mode === "shadow" && providerEnv.VERIFIER_URL
+        ? new VerifierClient(providerEnv.VERIFIER_URL, mode)
         : null;
+  }
+
+  private shouldScheduleShadow(): boolean {
+    return Boolean(this.verifierClient && this.executionCtx);
+  }
+
+  private scheduleShadow(
+    descriptor: KinematicDescriptor,
+    rawOutput: SolverOutput,
+    correctedOutput: SolverOutput,
+  ): void {
+    if (!this.verifierClient || !this.executionCtx) return;
+    this.executionCtx.waitUntil(
+      this.verifierClient.compareShadow(descriptor, rawOutput, correctedOutput).catch(() => {}),
+    );
   }
 
   async resolve(req: AgentResolveRequest): Promise<AgentResolveResponse> {
@@ -268,7 +294,9 @@ export class BiomechanicsAgentService {
         const desc = KinematicMuscleSolver.applyExecutionProfile(cached.descriptor, normalizedReq.executionProfile);
         const raw = this.solver.solveKinematics(desc);
         const ver = this.verifier.verifyAndCorrect(desc, raw);
-        void this.rattleClient?.compareShadow(desc, raw, ver.correctedResult);
+        if (ver.passed) {
+          this.scheduleShadow(desc, raw, ver.correctedResult);
+        }
         return {
           canonicalSlug: cached.canonicalSlug,
           displayName: cached.displayName,
@@ -290,6 +318,7 @@ export class BiomechanicsAgentService {
       const llmRes = await this.tryLlmExtraction(queryText, normalizedReq, t0);
       if (llmRes) {
         await this.persistCache(alias, normalizedReq.machineBrandHint, llmRes.response, llmRes.baseDescriptor, llmRes.baseSolved);
+        this.scheduleShadow(llmRes.descriptor, llmRes.rawSolved, llmRes.response.solved);
         return llmRes.response;
       }
     }
@@ -299,12 +328,17 @@ export class BiomechanicsAgentService {
       const cfRes = await this.tryWorkersAiExtraction(queryText, normalizedReq, t0);
       if (cfRes) {
         await this.persistCache(alias, normalizedReq.machineBrandHint, cfRes.response, cfRes.baseDescriptor, cfRes.baseSolved);
+        this.scheduleShadow(cfRes.descriptor, cfRes.rawSolved, cfRes.response.solved);
         return cfRes.response;
       }
     }
 
     // 3. Tier 0 / Tier 4: Детерминированный оффлайн RU/EN NLP + Solver + Verifier
     const offline = this.agent.resolveOffline(normalizedReq);
+    if (offline.verification.passed && this.shouldScheduleShadow()) {
+      const raw = this.solver.solveKinematics(offline.descriptor);
+      this.scheduleShadow(offline.descriptor, raw, offline.solved);
+    }
     return { ...offline, latencyMs: Date.now() - t0 };
   }
 
@@ -319,6 +353,7 @@ export class BiomechanicsAgentService {
     if (!verified.passed) {
       return { ok: false, verification: verified };
     }
+    this.scheduleShadow(updatedDescriptor, raw, verified.correctedResult);
     return {
       ok: true,
       solved: verified.correctedResult,
@@ -586,6 +621,8 @@ export class BiomechanicsAgentService {
           return {
             baseDescriptor: baseDesc,
             baseSolved: baseSolved.correctedResult,
+            descriptor,
+            rawSolved: raw,
             response: {
               canonicalSlug: extracted.canonicalSlug,
               displayName: req.locale === "en" ? extracted.displayNameEn : extracted.displayNameRu,
@@ -697,6 +734,8 @@ export class BiomechanicsAgentService {
           return {
             baseDescriptor: baseDesc,
             baseSolved: baseSolved.correctedResult,
+            descriptor,
+            rawSolved,
             response: {
               canonicalSlug: extracted.canonicalSlug,
               displayName: req.locale === "en" ? extracted.displayNameEn : extracted.displayNameRu,

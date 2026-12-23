@@ -6,8 +6,11 @@ on:
 
 jobs:
   verify:
-    uses: tyaga-app/.github/.github/workflows/node-ci.yml@main
+    uses: tyaga-gym/.github/.github/workflows/node-ci.yml@main
     with:
+      repo_dir: tyaga-api
+      checkout_core: true
       run_deps_check: true
       run_typecheck_tests: true
       run_build: true
+    secrets: inherit

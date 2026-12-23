@@ -7,7 +7,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/tyaga-app/tyaga-api.git"
+    "url": "https://github.com/tyaga-gym/tyaga-api.git"
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
@@ -17,7 +17,7 @@
     "./env": "./server/env.ts",
     "./http": "./server/http.ts",
     "./logger": "./server/logger.ts",
-    "./rattleVerifier": "./server/rattleVerifier.ts",
+    "./verifier": "./server/verifier.ts",
     "./*": "./server/*.ts"
   },
   "files": [

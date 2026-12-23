@@ -44,7 +44,12 @@ const fromRow = (row: WorkoutRow): Workout => ({
   updatedAt: row.updated_at,
 });
 
-export async function handleApi(request: Request, env: Env, preReadBody?: string) {
+export async function handleApi(
+  request: Request,
+  env: Env,
+  preReadBody?: string,
+  executionCtx?: Pick<ExecutionContext, "waitUntil">,
+) {
   const url = new URL(request.url);
   const reqId = request.headers.get("X-Request-Id") ?? crypto.randomUUID();
   const startedAt = Date.now();
@@ -95,7 +100,7 @@ export async function handleApi(request: Request, env: Env, preReadBody?: string
     if (authResponse) return withReqId(authResponse);
     // Skip Set-Cookie sliding refresh on /api/exercises so SW catalog cache never stores session tokens.
     const activeAccount = await accounts.require(request, { refreshCookie: url.pathname !== "/api/exercises" });
-    const response = await handleAuthorizedApi(request, env, url, userId, activeAccount, readJson);
+    const response = await handleAuthorizedApi(request, env, url, userId, activeAccount, readJson, executionCtx);
     return withReqId(accounts.withRefreshedSession(request, response));
   } catch (error) {
     if (error instanceof BodyTooLargeError) return withReqId(json({ error: error.message }, 413));
@@ -121,10 +126,11 @@ async function handleAuthorizedApi(
   userId: string,
   activeAccount: AccountProfile,
   readJson: () => Promise<unknown>,
+  executionCtx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
     if (url.pathname.startsWith("/api/push/")) return await handleRestPush(request, env, activeAccount.id, readJson);
     if (url.pathname.startsWith("/api/v4/biomechanics/")) {
-      const agentSvc = new BiomechanicsAgentService(env.DB, activeAccount.id, env);
+      const agentSvc = new BiomechanicsAgentService(env.DB, activeAccount.id, env, executionCtx);
       if (url.pathname === "/api/v4/biomechanics/resolve" && request.method === "POST") {
         const body = object(await readJson());
         const result = await agentSvc.resolve({
@@ -600,9 +606,9 @@ async function readBody(request: Request, preReadBody?: string) {
   return parseRequestJson(body);
 }
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/")) return handleApi(request, env);
+    if (url.pathname.startsWith("/api/")) return handleApi(request, env, undefined, ctx);
     const response = await env.ASSETS.fetch(request);
     if (
       url.pathname === "/tyaga.apk" &&
