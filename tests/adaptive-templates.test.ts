@@ -35,13 +35,13 @@ for (const [variant, expected] of [
   });
 }
 
-test("Balanced and v3: actual five-day programs differ in volume and bench frequency", () => {
+test("Balanced (5d) and DUP v2 (6d): full weekly plans differ in volume and bench frequency", () => {
   const balanced = create("Balanced");
-  const v3 = LaidDupPlan.routines({ startMonday: start, version: "v3", extras: true, light: true,
+  const v2 = LaidDupPlan.routines({ startMonday: start, version: "v2", extras: true, light: true,
     maxes: { bench: 90, squat: 110, deadlift: 130, ohp: 40 } });
-  assert.deepEqual(counts(v3), [16,16,17,22,17]);
+  assert.deepEqual(counts(v2), [21, 19, 19, 21, 23, 21]);
   const exposures = (r: Routine[]) => sessions(r).filter(w => w.exercises.some(e => e.exerciseId === "bench")).length;
-  assert.deepEqual([exposures(v3), exposures(balanced)], [1,2]);
+  assert.deepEqual([exposures(v2), exposures(balanced)], [1, 2]);
   assert.deepEqual(balanced.map(r => r.days), [[0],[1],[3],[4],[5]]);
   const rows = balanced.flatMap(r => r.exercises.filter(e => e.exerciseId === "row-chest-supported"));
   assert.match(rows[0].execution!.grip!, /ближе/);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { validWorkout, validRoutine } from "../server/validation";
+import { AnalyticsFacts } from "@tyaga-app/core/domain/AnalyticsFacts";
 import { LaidDupPlan } from "@tyaga-app/core/domain/LaidDupPlan";
 import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
 import { LaidV2Progression } from "@tyaga-app/core/domain/LaidV2Progression";
@@ -69,6 +70,29 @@ test("DUP v2 records rest before the next approach, distinguishes warmup and sup
   const between = { ...backoff, laidV2: LaidV2Log.begin(work, e, backoff, 10_260_000) };
   assert.deepEqual(between.laidV2.rest, { source: "measured", sameSeconds: 240, globalSeconds: 60, interveningWork: true });
   assert.equal(LaidV2Log.trustedRest(between), false);
+
+  // Antagonist superset (ohp-bar + row) must NOT falsely flag interveningWork via shared secondary "shoulders"
+  const ohpCycle = newCycle()[4];
+  const ohpW = at(ohpCycle, "2026-12-05");
+  const ohpEntry = ohpW.exercises.find((x) => x.exerciseId === "ohp-bar")!;
+  const rowEntry = at(newCycle()[2], "2026-12-03").exercises.find((x) => x.exerciseId === "row-chest-supported")!;
+  const ohpPrior = completed(ohpEntry.sets[0], { reps: 5 });
+  const rowPartner = { ...rowEntry.sets[0], done: true, laidV2: { endedAt: 10_200_000 } };
+  const supersetW = { ...ohpW, exercises: [{ ...ohpEntry, sets: [ohpPrior, ohpEntry.sets[1]] }, { ...rowEntry, sets: [rowPartner] }] };
+  const nextOhp = LaidV2Log.begin(supersetW, ohpEntry, ohpEntry.sets[1], 10_260_000);
+  assert.equal(nextOhp.rest?.source, "measured");
+  assert.equal(nextOhp.rest?.source === "measured" ? Boolean(nextOhp.rest.interveningWork) : true, false);
+});
+
+test("DUP v2 keeps independent measured rest when set-duration timestamps are malformed", () => {
+  const rest = { source: "measured" as const, sameSeconds: 120, globalSeconds: 90, warmupSeconds: 60, interveningWork: true as const };
+  for (const value of [
+    { startedAt: 99, endedAt: 10, rest },
+    { startedAt: "discarded", endedAt: Number.NaN, rest },
+    { rest },
+  ]) {
+    assert.deepEqual(LaidV2Log.normalize(value)?.rest, rest);
+  }
 });
 
 test("12 @ 2: short rest asks for more rest, long rest asks for confirmation, and failure never offers more weight", () => {
@@ -268,6 +292,39 @@ test("DUP v2: plan, saved routines, substitution slots and started week agree wi
   }
 });
 
+test("DUP v2: omitted energy evidence uses the conservative unknown state", () => {
+  const cycle = newCycle();
+  const bench = cycle[1], squat = cycle[0], p = bench.periodization!;
+  const append = (w: Workout, entry: Workout["exercises"][number]): Workout => ({
+    ...w,
+    exercises: [...w.exercises, entry],
+  });
+  const squatVolume = (date: string, count: number, rir: number) => {
+    const source = at(squat, date).exercises[0];
+    const base = source.sets[0];
+    return {
+      ...source,
+      sets: Array.from({ length: count }, (_, index) =>
+        completed({ ...base, id: `energy-${date}-${index}` }, { reps: base.reps, rir }),
+      ),
+    };
+  };
+  const prior = append(at(squat, "2026-11-30"), squatVolume("2026-11-30", 4, 3));
+  const first = append(top(bench, "2026-12-01", { rir: 4 }), squatVolume("2026-12-01", 28, 0));
+  const middle = append(at(squat, "2026-12-04"), squatVolume("2026-12-04", 1, 0));
+  const second = append(top(bench, "2026-12-08", { rir: 4 }), squatVolume("2026-12-08", 28, 0));
+  const workouts = [prior, first, middle, second];
+  const today = second.date;
+  const updates = (options: Parameters<typeof LaidDupPlan.v2TmChanges>[3]) =>
+    LaidDupPlan.v2TmChanges(p, workouts, today, options).updates.map(({ lift, toMax }) => [lift, toMax]);
+  const omitted = updates({});
+  const unknown = updates({ energyStatus: "unknown" });
+  const optimalSurplus = updates({ energyStatus: "optimal_surplus" });
+
+  assert.deepEqual(omitted, unknown);
+  assert.deepEqual(unknown, [["squat", 97.5]]);
+  assert.deepEqual(optimalSurplus, [["squat", 97.5], ["bench", 109.5]]);
+});
 test("DUP v2: deficit requires two strong confirmations and never rounds above the cap", () => {
   const r = newCycle()[1], p = r.periodization!;
   const options = { energyStatus: "deficit" as const };
@@ -418,4 +475,48 @@ test("DUP v2: preview compares the same future week on both paths and matches th
   assert.equal(LaidDupPlan.maxesFor(next,3).bench,change.toMax);
   const sets = at({...r,periodization:next},"2026-12-29").exercises[0].sets;
   assert.deepEqual(sets.map(s => [s.weight,s.reps]), [after.heavy,...Array(after.work.sets).fill(after.work)].map(s => [s.weightKg,s.reps]));
+});
+
+test("DUP v2: LaidV2Log.effectiveRir and AnalyticsFacts ignore unconfirmed v2 RIR", () => {
+  const r = newCycle()[1];
+  const w = at(r, "2026-12-08");
+  const baseSet = w.exercises[0].sets[0];
+  const unconfirmed: SetEntry = {
+    ...baseSet,
+    done: true,
+    rir: 1,
+    laidV2: { ...baseSet.laidV2 },
+  };
+  const confirmed: SetEntry = {
+    ...baseSet,
+    id: `${baseSet.id}-confirmed`,
+    done: true,
+    rir: 1,
+    laidV2: { ...baseSet.laidV2, rirSource: "explicit" },
+  };
+  const legacy: SetEntry = {
+    id: "legacy-1",
+    weight: 80,
+    reps: 5,
+    rir: 1,
+    warmup: false,
+    done: true,
+  };
+  assert.equal(LaidV2Log.effectiveRir(unconfirmed), null);
+  assert.equal(LaidV2Log.effectiveRir(confirmed), 1);
+  assert.equal(LaidV2Log.effectiveRir(legacy), 1);
+  assert.equal(AnalyticsFacts.isHard(unconfirmed), false);
+  assert.equal(AnalyticsFacts.isHard(confirmed), true);
+  assert.equal(AnalyticsFacts.isHard(legacy), true);
+
+  const workout: Workout = {
+    ...w,
+    exercises: [{ ...w.exercises[0], sets: [unconfirmed, confirmed] }],
+  };
+  const filtered = new AnalyticsFacts([workout], {
+    maxRir: 3,
+    timeZone: "UTC",
+    now: new Date("2026-12-09T12:00Z"),
+  }).sets();
+  assert.deepEqual(filtered.map((f) => f.set.id), [confirmed.id]);
 });

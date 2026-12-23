@@ -48,6 +48,7 @@ type NutritionProfileRow = {
   goal_mode: GoalMode;
   phase_started_date: string;
   creatine_start_date: string | null;
+  creatine_stop_date: string | null;
   carb_cycling_enabled: number;
   current_target_kcal: number | null;
   last_energy_status: EnergyStatus;
@@ -92,6 +93,7 @@ type DailyNutritionLogRow = {
   carbs_g: number | null;
   day_type: DupDayType;
   partial_log: number;
+  day_closed: number;
   notes: string | null;
   created_at: number;
   updated_at: number;
@@ -169,6 +171,10 @@ export class NutritionRepository {
       raw.creatineStartDate === null || raw.creatineStartDate === undefined
         ? null
         : calendarDate(raw.creatineStartDate, "creatineStartDate");
+    const creatineStopDate =
+      raw.creatineStopDate === null || raw.creatineStopDate === undefined
+        ? null
+        : calendarDate(raw.creatineStopDate, "creatineStopDate");
     const carbCyclingEnabled = optionalBool(raw.carbCyclingEnabled, true);
     const currentTargetKcal =
       raw.currentTargetKcal === null || raw.currentTargetKcal === undefined
@@ -190,6 +196,8 @@ export class NutritionRepository {
       if (byDate.has(date)) {
         throw new InputError("В журнале питания повторяются даты");
       }
+      const partialLog = optionalBool(item.partialLog, false);
+      const dayClosed = !partialLog && optionalBool(item.dayClosed, false);
       byDate.set(date, {
         date,
         caloriesKcal: Math.round(num(item.caloriesKcal, 0, 15000)),
@@ -207,7 +215,8 @@ export class NutritionRepository {
             : Math.round(num(item.carbsG, 0, 3000)),
         dayType:
           item.dayType === undefined ? "push" : oneOf(item.dayType, DAY_TYPES, "dayType"),
-        partialLog: optionalBool(item.partialLog, false),
+        partialLog,
+        ...(dayClosed ? { dayClosed: true } : {}),
       });
     }
 
@@ -216,6 +225,7 @@ export class NutritionRepository {
       goalMode,
       phaseStartedDate,
       creatineStartDate,
+      ...(creatineStopDate ? { creatineStopDate } : {}),
       carbCyclingEnabled,
       currentTargetKcal,
       lastEnergyStatus,
@@ -254,6 +264,7 @@ export class NutritionRepository {
       goalMode: profileRow.goal_mode,
       phaseStartedDate: profileRow.phase_started_date,
       creatineStartDate: profileRow.creatine_start_date,
+      ...(profileRow.creatine_stop_date ? { creatineStopDate: profileRow.creatine_stop_date } : {}),
       carbCyclingEnabled: profileRow.carb_cycling_enabled === 1,
       currentTargetKcal: profileRow.current_target_kcal,
       lastEnergyStatus: profileRow.last_energy_status,
@@ -265,6 +276,7 @@ export class NutritionRepository {
         ...(r.carbs_g !== null ? { carbsG: r.carbs_g } : {}),
         dayType: r.day_type,
         partialLog: r.partial_log === 1,
+        ...(r.day_closed === 1 && r.partial_log !== 1 ? { dayClosed: true } : {}),
       })),
     };
 
@@ -283,9 +295,9 @@ export class NutritionRepository {
           `INSERT INTO nutrition_profiles (
             user_id, sex, age_years, height_cm, baseline_weight_kg, body_fat_pct,
             ffm_formula, neat_level, weekly_training_sessions, training_level, long_levers,
-            goal_mode, phase_started_date, creatine_start_date, carb_cycling_enabled,
+            goal_mode, phase_started_date, creatine_start_date, creatine_stop_date, carb_cycling_enabled,
             current_target_kcal, last_energy_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(user_id) DO UPDATE SET
             sex = excluded.sex,
             age_years = excluded.age_years,
@@ -300,6 +312,7 @@ export class NutritionRepository {
             goal_mode = excluded.goal_mode,
             phase_started_date = excluded.phase_started_date,
             creatine_start_date = excluded.creatine_start_date,
+            creatine_stop_date = excluded.creatine_stop_date,
             carb_cycling_enabled = excluded.carb_cycling_enabled,
             current_target_kcal = excluded.current_target_kcal,
             last_energy_status = excluded.last_energy_status,
@@ -320,6 +333,7 @@ export class NutritionRepository {
           state.goalMode,
           state.phaseStartedDate,
           state.creatineStartDate ?? null,
+          state.creatineStopDate ?? null,
           state.carbCyclingEnabled ? 1 : 0,
           state.currentTargetKcal ?? null,
           state.lastEnergyStatus,
@@ -332,8 +346,8 @@ export class NutritionRepository {
           .prepare(
             `INSERT INTO daily_nutrition_logs (
               id, user_id, log_date, calories_kcal, protein_g, fat_g, carbs_g,
-              day_type, partial_log, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+              day_type, partial_log, day_closed, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
           )
           .bind(
             `${this.accountId}:${log.date}`,
@@ -345,6 +359,7 @@ export class NutritionRepository {
             log.carbsG ?? null,
             log.dayType ?? "push",
             log.partialLog ? 1 : 0,
+            log.dayClosed && !log.partialLog ? 1 : 0,
             now,
             now,
           ),

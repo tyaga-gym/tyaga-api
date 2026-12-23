@@ -216,16 +216,22 @@ export function validWorkout(
       const id = str(s.id, 80, 1);
       if (setIds.has(id)) throw new InputError("Повторяющийся ID подхода");
       setIds.add(id);
+      const droppedBy = s.droppedBy === undefined ? undefined : s.droppedBy === "stop_set" ? "stop_set" : (() => { throw new InputError("Некорректная причина снятия подхода"); })();
+      const done = bool(s.done);
+      if (droppedBy && done) throw new InputError("Снятый подход не может быть выполненным");
       const set: SetEntry = {
         id,
         weight: num(s.weight, 0, 1000),
         reps:
           exercise.recording.type === "duration"
             ? 1
-            : num(s.reps, 1, 200, true),
+            : droppedBy
+              ? num(s.reps, 0, 200, true)
+              : num(s.reps, 1, 200, true),
         rir: s.rir === null ? null : num(s.rir, 0, 10),
-        done: bool(s.done),
+        done,
         warmup: bool(s.warmup),
+        ...(droppedBy ? { droppedBy } : {}),
         ...(exercise.recording.loadMode === "assisted_bodyweight"
           ? { assistanceKg: num(s.assistanceKg, 0, 1000) }
           : {}),
