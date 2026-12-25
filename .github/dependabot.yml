@@ -1,4 +1,8 @@
 version: 2
+# Note: npm Dependabot updates are intentionally disabled for tyaga-api because
+# package.json references `"@tyaga-app/core": "file:../tyaga-core"` (sibling polyrepo),
+# which causes Dependabot's isolated npm updater to fail with ENOENT.
+# Coordinate npm updates across tyaga-core, tyaga-api, and tyaga-app via tyaga-dev / coordinated PRs.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -6,9 +10,10 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

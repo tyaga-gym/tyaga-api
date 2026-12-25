@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  SHADOW_PROJECTION_V2_LABEL,
   VERIFIER_BINARY_SHA256_HEADER,
   VERIFIER_ENGINE_HEADER,
+  VERIFIER_ENGINE_V2,
   VerifierClient,
   toVerifyPayload,
+  toVerifyV2Payload,
   type VerifyPayload,
   type VerifyResult,
+  type VerifyV2Payload,
+  type VerifyV2Result,
 } from "../server/verifier";
 import { resolveVerifierMode } from "../server/env";
 import worker, { handleApi, type Env } from "../server/index";
 import cloudWorker from "../server/cloud";
 import { BiomechanicsAgentService } from "../server/BiomechanicsAgentService";
+import { BiomechanicalVerifier } from "@tyaga-app/core/domain/BiomechanicalVerifier";
 import { KinematicMuscleSolver } from "@tyaga-app/core/domain/KinematicMuscleSolver";
 import { SEED_KINEMATICS_74 } from "@tyaga-app/core/domain/KinematicSeed74";
 import type { KinematicDescriptor, SolverOutput } from "@tyaga-app/core/domain/KinematicTypesV4";
@@ -47,6 +53,53 @@ function makeWireResult(overrides: Partial<Omit<VerifyResult, "binarySha256">> =
     expectedRoleWeight: 1000,
     wireProtocolVersion: "v1",
     engine: "rust-v1",
+    ...overrides,
+  };
+}
+
+function sampleV2Payload(): VerifyV2Payload {
+  const actionsPm = Array.from({ length: 20 }, () => 0);
+  actionsPm[9] = 800; // elbow_flexion
+  return {
+    benchAngleDeg: 0,
+    shoulderPlaneDeg: 45,
+    torsoAngleDeg: 45,
+    shoulderFlexionDeg: 0,
+    hipFlexionDeg: 0,
+    kneeFlexionDeg: 0,
+    supportTypeCode: 3,
+    implementCode: 2,
+    romCode: 0,
+    axialLoadPm: 500,
+    stretchScore: 2,
+    rawSfrBase10: 70,
+    rawSfrLong10: 60,
+    hasRectusFemorisRegion: false,
+    hasGastrocRegion: false,
+    hasSoleusRegion: false,
+    tricepsLongHeadRegionPm: 0,
+    actionsPm,
+    muscles: [{ id: "biceps-brachii", roleCode: 0, weightPm: 1000, scorePm: 850 }],
+  };
+}
+
+function makeWireV2Result(overrides: Partial<Omit<VerifyV2Result, "binarySha256">> = {}): Omit<VerifyV2Result, "binarySha256"> {
+  return {
+    passed: true,
+    status: "valid",
+    axialLoadPm: 500,
+    stretchScore: 2,
+    sfrBase10: 70,
+    sfrLong10: 60,
+    hasRectusFemorisRegion: false,
+    hasGastrocRegion: false,
+    hasSoleusRegion: false,
+    tricepsLongHeadRegionPm: 0,
+    primaryCount: 1,
+    violationCodes: [],
+    correctedMuscles: [{ id: "biceps-brachii", roleCode: 0, weightPm: 1000 }],
+    wireProtocolVersion: "v2",
+    engine: VERIFIER_ENGINE_V2,
     ...overrides,
   };
 }
@@ -198,16 +251,8 @@ function makeShadowFixture() {
     sfrBase: 7.0,
     sfrLongLevers: 6.0,
   };
-  const corrected: SolverOutput = {
-    ...raw,
-    axialLoadMultiplier: 0.15,
-    sfrBase: 6.5,
-    sfrLongLevers: 5.5,
-    muscles: {
-      "biceps-brachii": { role: "primary", weight: 1.0, score: 0.85 },
-    },
-  };
-  return { descriptor, raw, corrected };
+  const verification = new BiomechanicalVerifier().verifyAndCorrect(descriptor, raw);
+  return { descriptor, raw, corrected: verification.correctedResult, verification };
 }
 
 test("resolveVerifierMode accepts only VERIFIER_URL with off|shadow", () => {
@@ -300,7 +345,55 @@ test("toVerifyPayload skips unrepresentable inputs instead of clamping", () => {
   );
 });
 
-test("VerifierClient handles off mode, success headers, unavailability and invalid JSON", async () => {
+test("toVerifyV2Payload maps all 15-invariant fields and skips unrepresentable inputs", () => {
+  const { descriptor, raw } = makeShadowFixture();
+  const valid = toVerifyV2Payload(descriptor, raw);
+  assert.ok(valid);
+  assert.equal(valid.actionsPm.length, 20);
+  assert.equal(valid.actionsPm[9], 800); // elbow_flexion
+  assert.equal(valid.supportTypeCode, 3); // seated_unsupported
+  assert.equal(valid.implementCode, 2); // dumbbell
+  assert.equal(valid.romCode, 0); // full
+  assert.deepEqual(valid.muscles, [{ id: "biceps-brachii", roleCode: 0, weightPm: 1000, scorePm: 850 }]);
+
+  // Unknown ASCII muscle IDs are allowed in v2 so Rust exercises INV-01!
+  const withUnknown = toVerifyV2Payload(descriptor, {
+    ...raw,
+    muscles: {
+      ...raw.muscles,
+      ...({ "bogus-muscle-1": { role: "assistant", weight: 0.5, score: 0.6 } } as unknown as SolverOutput["muscles"]),
+    },
+  });
+  assert.ok(withUnknown);
+  assert.equal(withUnknown.muscles.length, 2);
+
+  // Empty muscles list is representable in v2 (exercises INV-15).
+  assert.ok(toVerifyV2Payload(descriptor, { ...raw, muscles: {} }));
+
+  // Invalid muscle ID characters, out-of-range angles, NaN values must skip safely.
+  assert.equal(
+    toVerifyV2Payload(descriptor, {
+      ...raw,
+      muscles: { "Invalid Muscle!": { role: "primary", weight: 1.0, score: 0.9 } } as unknown as SolverOutput["muscles"],
+    }),
+    null,
+  );
+  assert.equal(
+    toVerifyV2Payload({ ...descriptor, geometry: { ...descriptor.geometry, benchAngleDeg: 361 } }, raw),
+    null,
+  );
+  assert.equal(
+    toVerifyV2Payload({ ...descriptor, actions: { elbow_flexion: 1.1 } }, raw),
+    null,
+  );
+  assert.equal(toVerifyV2Payload(descriptor, { ...raw, sfrBase: Number.NaN }), null);
+  assert.equal(
+    toVerifyV2Payload(descriptor, { ...raw, regions: { triceps_long_head: 0.3 as unknown as 0.5 } }),
+    null,
+  );
+});
+
+test("VerifierClient handles off mode, success headers, unavailability and invalid JSON (v1)", async () => {
   let calls = 0;
   const offClient = new VerifierClient("http://verifier.local", "off", 200, async () => {
     calls++;
@@ -406,62 +499,151 @@ test("VerifierClient handles off mode, success headers, unavailability and inval
   assert.equal(events.includes("verifier_fallback"), false);
 });
 
-test("compareShadow stays silent on parity and reports diffs across all 7 fields", async () => {
-  const { descriptor, raw, corrected } = makeShadowFixture();
-  const matchingWire = makeWireResult({
-    anglesValid: true,
-    antagonistConflict: false,
-    sfrBase10: 65,
-    sfrLong10: 55,
-    axialLoadPm: 150,
-    quantizedWeightPm: 1000,
-    expectedRoleWeight: 1000,
+test("VerifierClient.verifyV2 validates headers, invariants, and rejects malformed responses", async () => {
+  const okClient = new VerifierClient("http://verifier.local/", "shadow", 200, async (url) => {
+    assert.equal(url, "http://verifier.local/v2/verify");
+    return new Response(JSON.stringify(makeWireV2Result()), {
+      status: 200,
+      headers: {
+        [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2,
+        [VERIFIER_BINARY_SHA256_HEADER]: VALID_SHA,
+      },
+    });
   });
+  const okRes = await okClient.verifyV2(sampleV2Payload());
+  assert.deepEqual(okRes, { ...makeWireV2Result(), binarySha256: VALID_SHA });
+
+  const badResponses: Response[] = [
+    // wrong header engine
+    new Response(JSON.stringify(makeWireV2Result()), {
+      status: 200,
+      headers: { [VERIFIER_ENGINE_HEADER]: "rust-v1" },
+    }),
+    // inconsistent passed vs status
+    new Response(JSON.stringify(makeWireV2Result({ passed: true, status: "hard_reject_retry", violationCodes: ["INV-11_IMPOSSIBLE_ANGLES"] })), {
+      status: 200,
+      headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 },
+    }),
+    // unknown violation code
+    new Response(JSON.stringify(makeWireV2Result({ status: "auto_corrected", violationCodes: ["INV-99_BOGUS"] })), {
+      status: 200,
+      headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 },
+    }),
+    // unsorted muscles
+    new Response(
+      JSON.stringify(
+        makeWireV2Result({
+          primaryCount: 2,
+          correctedMuscles: [
+            { id: "soleus", roleCode: 0, weightPm: 1000 },
+            { id: "biceps-brachii", roleCode: 0, weightPm: 1000 },
+          ],
+        }),
+      ),
+      { status: 200, headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 } },
+    ),
+    // mismatched primaryCount
+    new Response(JSON.stringify(makeWireV2Result({ primaryCount: 2 })), {
+      status: 200,
+      headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 },
+    }),
+  ];
+  const logs = await captureLogs(async () => {
+    for (const resp of badResponses) {
+      const cBad = new VerifierClient("http://verifier.local", "shadow", 200, async () => resp);
+      assert.equal(await cBad.verifyV2(sampleV2Payload()), null);
+    }
+  });
+  assert.equal(logs.filter((e) => e.event === "verifier_invalid_response").length, badResponses.length);
+});
+
+test("compareShadow stays silent on parity and reports diffs across all v2 fields", async () => {
+  const { descriptor, raw, corrected } = makeShadowFixture();
+  const matchingWire = makeWireV2Result();
 
   const silentLogs = await captureLogs(async () => {
-    const client = new VerifierClient("http://verifier.local", "shadow", 200, async () =>
-      new Response(JSON.stringify(matchingWire), {
+    const client = new VerifierClient("http://verifier.local", "shadow", 200, async (url) => {
+      assert.equal(url, "http://verifier.local/v2/verify");
+      return new Response(JSON.stringify(matchingWire), {
         status: 200,
         headers: {
-          [VERIFIER_ENGINE_HEADER]: "rust-v1",
+          [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2,
           [VERIFIER_BINARY_SHA256_HEADER]: VALID_SHA,
         },
-      }),
-    );
+      });
+    });
     await client.compareShadow(descriptor, raw, corrected);
   });
   assert.equal(silentLogs.length, 0);
 
-  const singleFieldDiffs: Array<[keyof VerifyResult, unknown]> = [
-    ["anglesValid", false],
-    ["antagonistConflict", true],
-    ["sfrBase10", 70],
-    ["sfrLong10", 60],
-    ["axialLoadPm", 500],
-    ["quantizedWeightPm", 500],
-    ["expectedRoleWeight", 500],
+  const fieldCases: Array<{
+    field: string;
+    wire: Omit<VerifyV2Result, "binarySha256">;
+  }> = [
+    {
+      field: "passed",
+      wire: makeWireV2Result({
+        passed: false,
+        status: "hard_reject_retry",
+        violationCodes: ["INV-11_IMPOSSIBLE_ANGLES"],
+      }),
+    },
+    {
+      field: "status",
+      wire: makeWireV2Result({
+        status: "auto_corrected",
+        violationCodes: ["INV-14_SFR_BOUNDS"],
+      }),
+    },
+    { field: "axialLoadPm", wire: makeWireV2Result({ axialLoadPm: 150 }) },
+    { field: "stretchScore", wire: makeWireV2Result({ stretchScore: 3 }) },
+    { field: "sfrBase10", wire: makeWireV2Result({ sfrBase10: 80 }) },
+    { field: "sfrLong10", wire: makeWireV2Result({ sfrLong10: 55 }) },
+    { field: "hasRectusFemorisRegion", wire: makeWireV2Result({ hasRectusFemorisRegion: true }) },
+    { field: "hasGastrocRegion", wire: makeWireV2Result({ hasGastrocRegion: true }) },
+    { field: "hasSoleusRegion", wire: makeWireV2Result({ hasSoleusRegion: true }) },
+    { field: "tricepsLongHeadRegionPm", wire: makeWireV2Result({ tricepsLongHeadRegionPm: 1000 }) },
+    {
+      field: "primaryCount",
+      wire: makeWireV2Result({
+        primaryCount: 2,
+        correctedMuscles: [
+          { id: "biceps-brachii", roleCode: 0, weightPm: 1000 },
+          { id: "brachialis", roleCode: 0, weightPm: 1000 },
+        ],
+      }),
+    },
+    {
+      field: "correctedMuscles",
+      wire: makeWireV2Result({
+        correctedMuscles: [
+          { id: "biceps-brachii", roleCode: 0, weightPm: 1000 },
+          { id: "brachialis", roleCode: 1, weightPm: 500 },
+        ],
+      }),
+    },
   ];
-  for (const [field, badVal] of singleFieldDiffs) {
+  for (const tc of fieldCases) {
     const diffLogs = await captureLogs(async () => {
       const client = new VerifierClient("http://verifier.local", "shadow", 200, async () =>
-        new Response(JSON.stringify({ ...matchingWire, [field]: badVal }), {
+        new Response(JSON.stringify(tc.wire), {
           status: 200,
           headers: {
-            [VERIFIER_ENGINE_HEADER]: "rust-v1",
+            [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2,
             [VERIFIER_BINARY_SHA256_HEADER]: VALID_SHA,
           },
         }),
       );
       await client.compareShadow(descriptor, raw, corrected);
     });
-    assert.equal(diffLogs.length, 1, `expected 1 diff log for ${field}`);
+    assert.equal(diffLogs.length, 1, `expected 1 diff log for ${tc.field}`);
     assert.equal(diffLogs[0].event, "ts_vs_verifier_diff");
     const meta = diffLogs[0].meta as Record<string, unknown>;
-    assert.equal(meta.engine, "rust-v1");
+    assert.equal(meta.engine, VERIFIER_ENGINE_V2);
     assert.equal(meta.binarySha256, VALID_SHA);
-    assert.equal(meta.projection, "3-angles-1-antagonist-pair-1-muscle");
+    assert.equal(meta.projection, SHADOW_PROJECTION_V2_LABEL);
     const diffs = JSON.parse(String(meta.diffs)) as Record<string, unknown>;
-    assert.ok(Object.hasOwn(diffs, field), `expected diff key ${field}`);
+    assert.ok(Object.hasOwn(diffs, tc.field), `expected diff key ${tc.field} in ${JSON.stringify(diffs)}`);
   }
 
   let fetchCalled = false;
@@ -481,19 +663,15 @@ test("compareShadow stays silent on parity and reports diffs across all 7 fields
     const client = new VerifierClient("http://verifier.local", "shadow", 200, async () =>
       new Response(
         JSON.stringify(
-          makeWireResult({
-            anglesValid: true,
-            antagonistConflict: true,
-            sfrBase10: 65,
-            sfrLong10: 55,
-            axialLoadPm: 150,
-            quantizedWeightPm: 1000,
-            expectedRoleWeight: 1000,
+          makeWireV2Result({
+            passed: false,
+            status: "hard_reject_retry",
+            violationCodes: ["INV-02_ANTAGONIST_CONFLICT"],
           }),
         ),
         {
           status: 200,
-          headers: { [VERIFIER_ENGINE_HEADER]: "rust-v1" },
+          headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 },
         },
       ),
     );
@@ -503,13 +681,17 @@ test("compareShadow stays silent on parity and reports diffs across all 7 fields
         geometry: { ...descriptor.geometry, benchAngleDeg: -30.4 },
         actions: { elbow_flexion: 0.6996, elbow_extension: 0.6996 },
       },
-      { ...raw, muscles: { "biceps-brachii": { role: "primary", weight: 1.0, score: 0.7496 } } },
+      raw,
       corrected,
     );
   });
   assert.equal(borderlineLogs.length, 1);
-  const borderlineDiffs = JSON.parse(String((borderlineLogs[0].meta as Record<string, unknown>).diffs)) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(borderlineDiffs).sort(), ["anglesValid", "antagonistConflict", "quantizedWeightPm"]);
+  const borderlineDiffs = JSON.parse(
+    String((borderlineLogs[0].meta as Record<string, unknown>).diffs),
+  ) as Record<string, { expected: unknown; observed: unknown }>;
+  assert.ok(Object.hasOwn(borderlineDiffs, "violationCodes"));
+  assert.equal(borderlineDiffs.violationCodes.expected, "INV-11_IMPOSSIBLE_ANGLES");
+  assert.equal(borderlineDiffs.violationCodes.observed, "INV-02_ANTAGONIST_CONFLICT");
 });
 
 test("health and health/deps use VERIFIER_URL and only off|shadow", async () => {
@@ -556,7 +738,7 @@ test("BiomechanicsAgentService schedules shadow via waitUntil on cache, LLM, Wor
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.endsWith("/v1/verify")) {
+    if (url.endsWith("/v2/verify")) {
       verifierCalls.push(url);
       await slowGate;
       return new Response("down", { status: 503 });
@@ -566,7 +748,7 @@ test("BiomechanicsAgentService schedules shadow via waitUntil on cache, LLM, Wor
         JSON.stringify({ choices: [{ message: { content: JSON.stringify(makeLlmPayload(desc)) } }] }),
         {
           status: 200,
-          headers: { [VERIFIER_ENGINE_HEADER]: "rust-v1" },
+          headers: { [VERIFIER_ENGINE_HEADER]: VERIFIER_ENGINE_V2 },
         },
       );
     }
@@ -690,7 +872,7 @@ test("worker.fetch and cloud.fetch thread ExecutionContext; context-less handleA
   const origFetch = globalThis.fetch;
   let verifierCalls = 0;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    if (String(input).endsWith("/v1/verify")) {
+    if (String(input).endsWith("/v2/verify")) {
       verifierCalls++;
       return new Response("down", { status: 503 });
     }
