@@ -33,3 +33,6 @@ npm run build
 ```
 
 Локально `@tyaga-app/core` подключён через `file:../tyaga-core`; CI в `tyaga-gym/.github` делает checkout `tyaga-gym/tyaga-core` рядом (для приватных репо задайте org-секрет `ORG_READ_TOKEN`).
+
+## Лицензия
+Распространяется по **MIT + NO CLAUDE License (`MITNC-1.0`)** — см. [`LICENSE`](LICENSE).

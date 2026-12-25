@@ -4,7 +4,7 @@
   "private": false,
   "type": "module",
   "description": "Tyaga Cloudflare Workers API and embeddable offline handleApi core",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/tyaga-gym/tyaga-api.git"
