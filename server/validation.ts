@@ -245,7 +245,10 @@ export function validWorkout(
       };
       if (s.execution !== undefined) set.execution = validExecution(s.execution);
       const laidV2 = LaidV2Log.normalize(s.laidV2);
-      if (laidV2) set.laidV2 = laidV2;
+      if (laidV2) {
+        set.laidV2 = laidV2;
+        if (laidV2.plan) set.rir = LaidV2Log.actualRir(set);
+      }
       const timing = SessionTelemetry.normalizeSetTiming(s.timing);
       if (timing) set.timing = timing;
       if (s.kind !== undefined) {

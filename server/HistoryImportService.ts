@@ -1,3 +1,5 @@
+import { ImportChunks } from "@tyaga-app/core/domain/ImportChunks";
+import { ownerWorkoutAliases, RESTORE_BASELINE } from "./RestoreIdentity";
 import { MachineRepository } from "./MachineRepository";
 import { validMachine } from "./validation";
 import type { Exercise, Workout, WorkoutExercise } from "@tyaga-app/core/lib/types";
@@ -21,12 +23,14 @@ export class HistoryImportService {
       if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) throw new InputError("Некорректные части импорта");
       return v;
     };
-    const parts = whole(input.parts, 2, 60);
+    const native = input.format === "tyaga";
+    const maxWorkouts = native ? ImportChunks.maxNativeWorkouts : ImportChunks.maxParts * ImportChunks.maxWorkouts;
+    const parts = whole(input.parts, 2, native ? ImportChunks.maxNativeParts : ImportChunks.maxParts);
     if (input.runId === undefined || input.manifestHash === undefined) throw new InputError("У многосоставного импорта должен быть общий runId и хэш файла");
     if (input.finalize === true) return { parts, part: -1, finalize: true, total: 0 };
     return {
       parts, part: whole(input.part, 0, parts - 1), finalize: false,
-      total: input.totalWorkouts === undefined ? 0 : whole(input.totalWorkouts, 1, 60 * 30),
+      total: input.totalWorkouts === undefined ? 0 : whole(input.totalWorkouts, 1, maxWorkouts),
     };
   }
   async import(value: unknown) {
@@ -148,6 +152,11 @@ export class HistoryImportService {
       new ProductRepository(this.db, this.owner).definitions(ids),
     ]);
     const definitions = new Map([...wger, ...personal]);
+    const customIds = [...new Set(ids.filter(id => id.startsWith("custom:") && !personal.has(id)))];
+    const reserved = format === "tyaga" && customIds.length ? await this.db.prepare(
+      "SELECT id FROM custom_exercises WHERE id IN (SELECT value FROM json_each(?)) AND owner_id<>?",
+    ).bind(JSON.stringify(customIds), this.owner).all<{id: string}>() : {results: []};
+    const foreignExercises = new Set(reserved.results.map(row => row.id));
     for (const e of allEntries) {
       const existing =
         typeof e.exerciseId === "string"
@@ -179,7 +188,7 @@ export class HistoryImportService {
               return { muscleId: role.muscleId, role: role.role };
             })
           : undefined;
-      const exercise = await new PersonalExerciseFactory().create({
+      const fields = {
         familyId,
         name,
         nameEn: typeof raw?.nameEn === "string" ? raw.nameEn : sourceName,
@@ -199,19 +208,43 @@ export class HistoryImportService {
           implementCount: 1,
           laterality: "bilateral",
         },
-      });
+      };
+      const factory = new PersonalExerciseFactory();
+      let exercise: Exercise | undefined;
+      if (format === "tyaga" && custom && typeof custom.familyId === "string" && /^[a-zA-Z0-9-]+$/.test(custom.familyId)
+        && typeof e.exerciseId === "string" && !foreignExercises.has(e.exerciseId)) {
+        const rebuilt = await factory.create({ ...fields, familyId: custom.familyId, origin: custom.origin });
+        if (rebuilt.id === e.exerciseId) exercise = rebuilt;
+      }
+      exercise ??= await factory.create(fields);
       proposals.set(exercise.id, exercise);
       e.resolvedId = exercise.id;
       if (typeof e.exerciseId === "string") idMap[e.exerciseId] = exercise.id;
       definitions.set(exercise.id, exercise);
     }
-    // Hash the source session identity, not transient UI IDs or translated labels.
+    // Native exports carry a portable ID. The global PK, however, may already
+    // belong to another account. In that case use an owner-scoped physical key.
+    const sourceIds = inputs.map(source => {
+      if (format !== "tyaga" || source.nativeId === undefined) return undefined;
+      const id = str(source.nativeId, 80, 1);
+      if (id !== source.nativeId || source.sourceKey !== `tyaga|${id}` || id.includes("\0"))
+        throw new InputError("ID тренировки не соответствует источнику копии");
+      return id;
+    });
+    const idsToResolve = sourceIds.filter((id): id is string => !!id);
+    const aliases = await ownerWorkoutAliases(this.db, this.owner, idsToResolve);
+    const occupied = idsToResolve.length ? await this.db.prepare(
+      "SELECT id FROM workouts WHERE id IN (SELECT value FROM json_each(?)) AND owner_id<>?",
+    ).bind(JSON.stringify(idsToResolve), this.owner).all<{id: string}>() : {results: []};
+    const foreign = new Set(occupied.results.map(row => row.id));
     const workouts: Workout[] = [];
-    for (const source of inputs) {
+    for (const [index, source] of inputs.entries()) {
       const key = str(source.sourceKey, 1000, 1);
-      const id = `import:${ownerHash}:${await digest(key)}`;
+      const native = sourceIds[index];
+      const id = (native && (aliases.get(native) ?? (!foreign.has(native) ? native : undefined)))
+        ?? `import:${ownerHash}:${await digest(key)}`;
       const entries = (source.exercises as Record<string, unknown>[]).map(
-        (e) => {
+        (e, exerciseIndex) => {
           const exerciseId = String(e.resolvedId ?? e.exerciseId),
             definition =
               exerciseById(exerciseId, (e.catalogRevision ?? 2) as 1 | 2 | 3) ??
@@ -230,10 +263,12 @@ export class HistoryImportService {
             ...(e.execution !== undefined ? { execution: e.execution as WorkoutExercise["execution"] } : {}),
             ...(e.supersetId !== undefined ? { supersetId: e.supersetId as string } : {}),
             ...(e.machineInstanceId !== undefined ? { machineInstanceId: String(e.machineInstanceId), machineSnapshot: e.machineSnapshot ? validMachine(e.machineSnapshot) : machineDefinitions.get(String(e.machineInstanceId)) } : {}),
-            sets: e.sets.map((s, i) => ({
-              ...object(s),
-              id: `${id}:${workouts.length}:${i}:${(source.exercises as unknown[]).indexOf(e)}`,
-            })) as WorkoutExercise["sets"],
+            sets: e.sets.map((s, i) => {
+              const set = object(s);
+              return { ...set, id: native
+                ? set.id ?? `restore:${id.slice(-56)}:${exerciseIndex}:${i}`
+                : `${id}:${index}:${i}:${exerciseIndex}` };
+            }) as WorkoutExercise["sets"],
             ...(e.equipmentNote
               ? { equipmentNote: str(e.equipmentNote, 120) }
               : format === "tyaga" && !e.machineInstanceId &&
@@ -303,10 +338,7 @@ export class HistoryImportService {
       );
       workouts.push(w);
     }
-    const duplicateIds = inputs
-      .filter((w) => typeof w.nativeId === "string")
-      .map((w) => str(w.nativeId, 80, 1));
-    const keys = [...new Set([...workouts.map((w) => w.id), ...duplicateIds])];
+    const keys = [...new Set(workouts.map((w) => w.id))];
     const existing = await this.db
       .prepare(
         `SELECT id,payload,date,revision FROM workouts WHERE owner_id=? AND id IN (${keys.map(() => "?").join(",")})`,
@@ -328,16 +360,25 @@ export class HistoryImportService {
           replace.add(current.id);
       }
     }
-    const kept =
-      input.replace === true && format !== "tyaga"
-        ? workouts.filter((w) => present.has(w.id) && !replace.has(w.id)).length
-        : 0;
-    const pending = workouts.filter(
-      (w, i) =>
-        (!present.has(w.id) || replace.has(w.id)) &&
-        !present.has(String(inputs[i].nativeId ?? "")),
-    );
-    const unique = [...new Map(pending.map((w) => [w.id, w])).values()];
+    const conflicts = new Map<string, string>();
+    const pending = new Map<string, Workout>();
+    for (const w of workouts) {
+      if (format === "tyaga") {
+        const payload = JSON.stringify({ ...w, revision: undefined });
+        const current = byId.get(w.id);
+        if (current) {
+          const { revision: _revision, updatedAt: _updated, ...saved } = JSON.parse(current.payload);
+          if (await canonicalHash(saved) !== await canonicalHash(JSON.parse(payload))) conflicts.set(w.id, payload);
+          continue;
+        }
+        if (pending.has(w.id) && await canonicalHash(pending.get(w.id)) !== await canonicalHash(w))
+          throw new InputError("В копии несколько разных версий одной тренировки. Раздели их перед импортом.");
+      }
+      if (!present.has(w.id) || replace.has(w.id)) pending.set(w.id, w);
+    }
+    const kept = format === "tyaga" ? conflicts.size : input.replace === true
+      ? workouts.filter((w) => present.has(w.id) && !replace.has(w.id)).length : 0;
+    const unique = [...pending.values()];
     const proposedIds = [...proposals.keys()];
     if (proposedIds.length) {
       const current = await this.db
@@ -445,6 +486,12 @@ export class HistoryImportService {
         previous?.payload_hash ?? null, previous?.payload ?? null, old?.date ?? null,
         old?.revision ?? null, this.owner, runId));
     }
+    for (const [id, payload] of conflicts) {
+      statements.push(this.db.prepare(
+        `INSERT OR REPLACE INTO workout_import_dependencies(owner_id,run_id,kind,id,payload,updated_at)
+         VALUES(?,?,'workout_conflict',?,?,?)`,
+      ).bind(this.owner, runId, id, payload, stamp));
+    }
     for (const machine of machineProposals.values()) {
       const { revision: _revision, ...content } = machine;
       statements.push(this.db.prepare(
@@ -464,7 +511,7 @@ export class HistoryImportService {
     if (chunk) {
       const partNote = {
         parts: chunk.parts, totalWorkouts: chunk.total,
-        chunkHash, stagedIds: unique.map((w) => w.id), replacedIds: replacing.map((w) => w.id),
+        format, chunkHash, stagedIds: unique.map((w) => w.id), replacedIds: replacing.map((w) => w.id),
         kept, sourceCount: inputs.length, exercises: [...proposals.values()], exerciseIdMap: idMap,
       };
       statements.push(this.db.prepare(
@@ -490,7 +537,7 @@ export class HistoryImportService {
       "SELECT COUNT(*) AS count FROM workout_import_staging WHERE owner_id=? AND run_id=?",
     ).bind(this.owner, runId).first<{ count: number }>();
     if (staged?.count !== prepared.length) throw new InputError("Импорт не подготовлен полностью. Повтори эту же операцию.");
-    return this.requestFinalize(runId);
+    return this.requestFinalize(runId, format === "tyaga");
   }
 
   /**
@@ -506,10 +553,35 @@ export class HistoryImportService {
     ).bind(this.owner, this.owner, runId);
   }
 
-  private async requestFinalize(runId: string) {
+  private finalizeStatements(runId: string, native: boolean) {
+    // Re-check the global PK in the same transaction as the trigger: a different
+    // account could have claimed the ID since dry-run or since an earlier part.
+    const publish = this.db.prepare(
+      `INSERT INTO workout_import_finalize_requests(owner_id,run_id)
+       SELECT ?,? WHERE NOT EXISTS (
+         SELECT 1 FROM workout_import_staging s JOIN workouts w ON w.id=s.workout_id
+         WHERE s.owner_id=? AND s.run_id=? AND w.owner_id<>s.owner_id
+       )`,
+    ).bind(this.owner, runId, this.owner, runId);
+    if (!native) return [publish];
+    return [publish,
+      this.db.prepare(
+        `UPDATE sync_versions SET version_at=? WHERE owner_id=? AND kind='workout' AND deleted=0
+         AND doc_id IN (SELECT workout_id FROM workout_import_receipts WHERE owner_id=? AND run_id=? AND active=1)`,
+      ).bind(RESTORE_BASELINE, this.owner, this.owner, runId),
+      this.db.prepare(
+        `INSERT OR IGNORE INTO workout_sync_recovery(owner_id,workout_id,version_at,date,payload,revision,received_at)
+         SELECT d.owner_id,d.id,?,json_extract(d.payload,'$.date'),d.payload,1,d.updated_at
+         FROM workout_import_dependencies d JOIN workout_import_runs r ON r.owner_id=d.owner_id AND r.run_id=d.run_id
+         WHERE d.owner_id=? AND d.run_id=? AND d.kind='workout_conflict' AND r.state='committed'`,
+      ).bind(RESTORE_BASELINE, this.owner, runId),
+    ];
+  }
+
+  private async requestFinalize(runId: string, native: boolean) {
     await this.db.batch([
       this.releaseOrphanReceipts(runId),
-      this.db.prepare("INSERT INTO workout_import_finalize_requests(owner_id,run_id) VALUES(?,?)").bind(this.owner, runId),
+      ...this.finalizeStatements(runId, native),
     ]);
     return this.committedResult(runId);
   }
@@ -537,7 +609,7 @@ export class HistoryImportService {
       "SELECT id,payload FROM workout_import_dependencies WHERE owner_id=? AND run_id=? AND kind='part'",
     ).bind(this.owner, runId).all<{ id: string; payload: string }>();
     const notes = new Map(rows.results.map((r) => [Number(r.id), JSON.parse(r.payload) as {
-      parts?: number; totalWorkouts?: number;
+      format?: string; parts?: number; totalWorkouts?: number;
       stagedIds: string[]; replacedIds: string[]; kept: number; sourceCount: number;
       exercises: Exercise[]; exerciseIdMap: Record<string, string>;
     }]));
@@ -561,6 +633,12 @@ export class HistoryImportService {
       Object.assign(idMap, note.exerciseIdMap);
       kept += note.kept;
     }
+    const format = notes.get(0)?.format;
+    if (notes.size !== parts || [...notes.values()].some(note => note.format !== format))
+      throw new InputError("Изменился формат или число частей импорта. Проверь файл.");
+    const native = format === "tyaga";
+    if (expectedSources > (native ? ImportChunks.maxNativeWorkouts : ImportChunks.maxParts * ImportChunks.maxWorkouts))
+      throw new InputError("Слишком много тренировок. Раздели экспорт.");
     const newCustom = await this.db.prepare(
       `SELECT COUNT(*) AS count FROM workout_import_dependencies d WHERE d.owner_id=? AND d.run_id=? AND d.kind='custom_exercise'
        AND NOT EXISTS (SELECT 1 FROM custom_exercises c WHERE c.owner_id=d.owner_id AND c.id=d.id)`,
@@ -579,7 +657,7 @@ export class HistoryImportService {
       this.db.prepare(
         "UPDATE workout_import_runs SET workout_count=?,result=? WHERE owner_id=? AND run_id=? AND state='staging'",
       ).bind(added.size, JSON.stringify(result), this.owner, runId),
-      this.db.prepare("INSERT INTO workout_import_finalize_requests(owner_id,run_id) VALUES(?,?)").bind(this.owner, runId),
+      ...this.finalizeStatements(runId, native),
     ]);
     return this.committedResult(runId);
   }

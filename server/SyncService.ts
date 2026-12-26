@@ -1,3 +1,4 @@
+import { ownerWorkoutAliases, RESTORE_BASELINE } from "./RestoreIdentity";
 import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
 import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
 import {
@@ -126,12 +127,21 @@ export class SyncService {
     const list = object(input).docs;
     if (!Array.isArray(list) || list.length > 100) throw new InputError("Не больше 100 документов за раз");
     const rawDocs = list.map(parseDoc);
-    // Идемпотентная дедупликация внутри одного батча: при повторе одного (kind, id) побеждает самая свежая versionAt.
+    const aliases = await ownerWorkoutAliases(this.db, this.ownerId,
+      rawDocs.filter(d => d.kind === "workout").map(d => d.id));
+    const target = (d: SyncDoc) => d.kind === "workout" ? aliases.get(d.id) ?? d.id : d.id;
     const dedup = new Map<string, SyncDoc>();
+    const displaced: SyncDoc[] = [];
     for (const d of rawDocs) {
-      const k = `${d.kind}:${d.id}`;
+      const k = `${d.kind}:${target(d)}`;
       const prev = dedup.get(k);
-      if (!prev || isNewerVersion(d.versionAt, prev.versionAt)) dedup.set(k, d);
+      if (!prev) { dedup.set(k, d); continue; }
+      // An alias can identify an existing workout, never authorize overwriting
+      // it. Prefer the actual document when both are in this batch.
+      const replace = d.id !== prev.id ? d.id === target(d) : isNewerVersion(d.versionAt, prev.versionAt);
+      if (replace) dedup.set(k, d);
+      const loser = replace ? prev : d;
+      if (loser.kind === "workout" && loser.row && d.row?.payload !== prev.row?.payload) displaced.push(loser);
     }
     const docs = [...dedup.values()];
     const local = docs.length
@@ -141,7 +151,7 @@ export class SyncService {
       : [];
     const currentWorkouts = docs.some((d) => d.kind === "workout")
       ? await this.db.batch(docs.map((d) => d.kind === "workout"
-        ? this.db.prepare("SELECT date,payload,revision FROM workouts WHERE owner_id=? AND id=?").bind(this.ownerId, d.id)
+        ? this.db.prepare("SELECT date,payload,revision FROM workouts WHERE owner_id=? AND id=?").bind(this.ownerId, target(d))
         : this.db.prepare("SELECT NULL AS date,NULL AS payload,NULL AS revision WHERE 0")))
       : [];
     const existingOwners = docs.length
@@ -156,9 +166,18 @@ export class SyncService {
       const existingOwner = (existingOwners[i].results[0] as { owner_id: string } | undefined)?.owner_id;
       if (existingOwner && existingOwner !== this.ownerId) return false;
       const current = (local[i].results[0] as { version_at: string } | undefined)?.version_at;
-      return isNewerVersion(d.versionAt, current);
+      const write = d.id === target(d) && isNewerVersion(d.versionAt, current);
+      if (!write && d.kind === "workout" && d.row) {
+        const prior = currentWorkouts[i].results[0] as {payload: string} | undefined;
+        if (d.row.payload !== prior?.payload) displaced.push(d);
+      }
+      return write;
     });
-    const statements = newer.flatMap((d) => {
+    const statements = displaced.map(d => this.db.prepare(
+      `INSERT OR IGNORE INTO workout_sync_recovery(owner_id,workout_id,version_at,date,payload,revision,received_at)
+       VALUES(?,?,?,?,?,?,?)`,
+    ).bind(this.ownerId, target(d), d.versionAt, d.row!.date, d.row!.payload, d.row!.revision, new Date().toISOString()));
+    for (const d of newer) {
       const table = TABLES[d.kind];
       const idx = docs.indexOf(d);
       const prior = d.kind === "workout"
@@ -176,7 +195,10 @@ export class SyncService {
       const write = d.deleted
         ? this.db.prepare(table.remove).bind(this.ownerId, d.id)
         : this.db.prepare(table.upsert).bind(this.ownerId, ...table.columns.map(([name]) => d.row![name]));
-      return [
+      if (localVersion === RESTORE_BASELINE) statements.push(this.db.prepare(
+        "UPDATE workout_import_receipts SET active=0 WHERE owner_id=? AND workout_id=? AND active=1",
+      ).bind(this.ownerId, d.id));
+      statements.push(
         ...recovery,
         write,
         // The trigger stamped "now"; keep the document's own version time instead.
@@ -184,8 +206,8 @@ export class SyncService {
         this.db
           .prepare("INSERT INTO sync_versions (owner_id, kind, doc_id, version_at, deleted) VALUES (?, ?, ?, ?, ?)")
           .bind(this.ownerId, d.kind, d.id, d.versionAt, d.deleted ? 1 : 0),
-      ];
-    });
+      );
+    }
     if (statements.length) await this.db.batch(statements);
     return { applied: newer.length, skipped: rawDocs.length - newer.length };
   }
