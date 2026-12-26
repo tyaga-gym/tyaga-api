@@ -31,6 +31,7 @@ import { BodyweightRepository } from "./BodyweightRepository";
 import { NutritionRepository } from "./NutritionRepository";
 import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
+import { handleOpenUiCoach } from "./OpenUiCoachService";
 import { handleRestPush } from "./RestPushRoutes";
 import { BodyTooLargeError, json, readTextLimited, storageUnavailable } from "./http";
 import { type Env, resolveVerifierMode } from "./env";
@@ -129,6 +130,9 @@ async function handleAuthorizedApi(
   executionCtx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
     if (url.pathname.startsWith("/api/push/")) return await handleRestPush(request, env, activeAccount.id, readJson);
+    if (url.pathname.startsWith("/api/ai-coach/")) {
+      return await handleOpenUiCoach(request, env, url, userId, activeAccount, readJson);
+    }
     if (url.pathname.startsWith("/api/v4/biomechanics/")) {
       const agentSvc = new BiomechanicsAgentService(env.DB, activeAccount.id, env, executionCtx);
       if (url.pathname === "/api/v4/biomechanics/resolve" && request.method === "POST") {

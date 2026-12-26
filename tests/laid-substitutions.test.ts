@@ -286,8 +286,8 @@ test("waveProgress считает плановые пики и фактичес�
   });
 
   const workouts = [
-    doneWorkout("2026-11-10", [["bench", 75, 3]]), // Неделя 1 (Волна 1): e1RM = 75 * (1 + 3/30) = 82.5
-    doneWorkout("2026-12-02", [["bench", 80, 3]]), // Неделя 4 (Волна 2): e1RM = 80 * 1.1 = 88
+    doneWorkout("2026-11-10", [["bench", 75, 3]]), // Неделя 1 (Волна 1): AnchoredExp = 80.9
+    doneWorkout("2026-12-02", [["bench", 80, 3]]), // Неделя 4 (Волна 2): AnchoredExp = 86.3
   ];
 
   const series = LaidDupPlan.waveProgress(cycle, workouts, "2026-12-05");
@@ -296,10 +296,10 @@ test("waveProgress считает плановые пики и фактичес�
   const bench = series.find((s) => s.lift === "bench")!;
   assert.equal(bench.weeks.length, 9);
   assert.equal(bench.startMaxKg, 80);
-  assert.equal(bench.bestE1rm, 88);
-  assert.equal(bench.deltaKg, 8);
-  assert.equal(bench.waves[0].bestE1rm, 82.5);
-  assert.equal(bench.waves[1].bestE1rm, 88);
+  assert.equal(bench.bestE1rm, 86.3);
+  assert.equal(bench.deltaKg, 6.3);
+  assert.equal(bench.waves[0].bestE1rm, 80.9);
+  assert.equal(bench.waves[1].bestE1rm, 86.3);
   assert.equal(bench.waves[2].bestE1rm, null);
   assert.ok((bench.waves[2].plannedPeakKg ?? 0) >= (bench.waves[0].plannedPeakKg ?? 0));
 });

@@ -1,4 +1,5 @@
 import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
+import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
 import { ExecutionProfile } from "@tyaga-app/core/domain/ExecutionProfile";
 import { MachineRegistry } from "@tyaga-app/core/domain/MachineRegistry";
 import type { MachineInstance, RoutineOccurrenceOverride, RoutinePeriodization, SetEntry } from "@tyaga-app/core/lib/types";
@@ -245,10 +246,12 @@ export function validWorkout(
       if (s.execution !== undefined) set.execution = validExecution(s.execution);
       const laidV2 = LaidV2Log.normalize(s.laidV2);
       if (laidV2) set.laidV2 = laidV2;
+      const timing = SessionTelemetry.normalizeSetTiming(s.timing);
+      if (timing) set.timing = timing;
       if (s.kind !== undefined) {
-        if (!isChoice(s.kind, ["normal", "warmup", "dropset", "myorep"])) throw new InputError("Неизвестный тип подхода");
+        if (!isChoice(s.kind, ["normal", "warmup", "dropset", "myorep", "reactivation"])) throw new InputError("Неизвестный тип подхода");
         set.kind = s.kind;
-        if ((set.kind === "warmup") !== set.warmup) throw new InputError("Тип подхода не совпадает с отметкой разминки");
+        if ((set.kind === "warmup" || set.kind === "reactivation") !== set.warmup) throw new InputError("Тип подхода не совпадает с отметкой разминки");
       }
       if (s.performedSides !== undefined) {
         if (exercise.recording.laterality !== "unilateral" || !isChoice(s.performedSides, ["both", "left", "right"])) throw new InputError("Проверь стороны подхода");
@@ -354,6 +357,8 @@ export function validWorkout(
   if (w.programDate !== undefined) result.programDate = validProgramDate(w.programDate);
   if (w.restSeconds !== undefined)
     result.restSeconds = num(w.restSeconds, 15, 600, true);
+  const sessionTiming = SessionTelemetry.normalizeSessionTiming(w.sessionTiming);
+  if (sessionTiming) result.sessionTiming = sessionTiming;
   return result;
 }
 export function validCycle(value: unknown): RoutineCycle {
@@ -427,7 +432,7 @@ export function validRoutine(
     ...(overrides.length ? { occurrenceOverrides: overrides } : {}),
     exercises: exercises.map((e) => ({
       ...e,
-      sets: e.sets.map(({ laidV2: _laidV2, ...s }) => ({ ...s, done: false })),
+      sets: e.sets.map(({ laidV2: _laidV2, timing: _timing, ...s }) => ({ ...s, done: false })),
     })),
     restSeconds: num(v.restSeconds, 15, 600, true),
     progression: v.progression,

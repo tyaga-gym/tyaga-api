@@ -1,4 +1,5 @@
 import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
+import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
 import {
   InputError,
   isChoice,
@@ -197,7 +198,7 @@ export class SyncService {
   }
 }
 
-function validateWorkoutSyncPayload(id: string, rowDate: string, payload: Record<string, unknown>) {
+function validateWorkoutSyncPayload(id: string, rowDate: string, payload: Record<string, unknown>): boolean {
   if (!isCalendarDate(rowDate)) throw new InputError("Некорректная дата тренировки");
   if (payload.id !== undefined && str(payload.id, 80, 1) !== id)
     throw new InputError("ID тренировки не совпадает с документом");
@@ -212,6 +213,7 @@ function validateWorkoutSyncPayload(id: string, rowDate: string, payload: Record
   if (payload.programDate !== undefined) validProgramDate(payload.programDate);
   if (!Array.isArray(payload.exercises) || !payload.exercises.length || payload.exercises.length > 30)
     throw new InputError("В синхронизируемой тренировке должен быть список упражнений");
+  let normalized = false;
   for (const rawEx of payload.exercises) {
     const ex = object(rawEx);
     str(ex.exerciseId, 80, 1);
@@ -225,8 +227,27 @@ function validateWorkoutSyncPayload(id: string, rowDate: string, payload: Record
       if ((s.done !== undefined && typeof s.done !== "boolean") || (s.warmup !== undefined && typeof s.warmup !== "boolean"))
         throw new InputError("Проверь отметки подхода");
       if (s.rir !== null && s.rir !== undefined) num(s.rir, 0, 10);
+      if (s.kind !== undefined) {
+        if (!isChoice(s.kind, ["normal", "warmup", "dropset", "myorep", "reactivation"]))
+          throw new InputError("Неизвестный тип подхода");
+        if ((s.kind === "warmup" || s.kind === "reactivation") !== Boolean(s.warmup))
+          throw new InputError("Тип подхода не совпадает с отметкой разминки");
+      }
+      if (s.timing !== undefined) {
+        const cleanTiming = SessionTelemetry.normalizeSetTiming(s.timing);
+        if (cleanTiming) s.timing = cleanTiming;
+        else delete s.timing;
+        normalized = true;
+      }
     }
   }
+  if (payload.sessionTiming !== undefined) {
+    const cleanSessionTiming = SessionTelemetry.normalizeSessionTiming(payload.sessionTiming);
+    if (cleanSessionTiming) payload.sessionTiming = cleanSessionTiming;
+    else delete payload.sessionTiming;
+    normalized = true;
+  }
+  return normalized;
 }
 
 function validateRoutineSyncPayload(id: string, payload: Record<string, unknown>) {
@@ -299,10 +320,10 @@ function parseDoc(value: unknown): SyncDoc {
       row.payload = JSON.stringify(payload);
     }
     if (kind === "workout") {
-      validateWorkoutSyncPayload(id, String(row.date), payload);
+      const normalized = validateWorkoutSyncPayload(id, String(row.date), payload);
       // The row is authoritative: older clients can move the date in the row only.
-      // Keep the parsed payload (which /api/data reads) aligned with that row.
-      if (payload.id !== id || payload.date !== row.date)
+      // Keep the parsed payload (which /api/data reads) aligned with that row and sanitized timing.
+      if (normalized || payload.id !== id || payload.date !== row.date)
         row.payload = JSON.stringify({ ...payload, id, date: row.date });
     }
     if (kind === "settings") {

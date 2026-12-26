@@ -9,6 +9,9 @@ export interface Env {
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
+  THESYS_API_KEY?: string;
+  OPENUI_MODEL?: string;
+  THESYS_BASE_URL?: string;
   VERIFIER_MODE?: VerifierMode;
   VERIFIER_URL?: string;
   APP_ENV?: string;

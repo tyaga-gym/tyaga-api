@@ -353,7 +353,7 @@ test("R10-REQ04: «Сделана» / «Пропущена» / «Впереди�
   assert.deepEqual(LaidDupPlan.status(push1, [laidDone(legs1, "2026-11-10")], 0, "2026-11-20"), { state: "missed" });
 });
 
-test("R10-REQ04: оценка 1ПМ по истории — Эпли, 100 × 8 → 126,7; без истории — null; рабочие подходы без отметки не считаются", () => {
+test("R10-REQ04: оценка 1ПМ по истории — AnchoredExp, 100 × 8 → 128; без истории — null; рабочие подходы без отметки не считаются", () => {
   const w = makeWorkout(["bench"], [], TZ, true);
   w.date = "2026-11-02";
   w.exercises[0].sets = [
@@ -361,9 +361,9 @@ test("R10-REQ04: оценка 1ПМ по истории — Эпли, 100 × 8 �
     { id: "b", weight: 150, reps: 8, rir: 2, warmup: false, done: false },
     { id: "c", weight: 150, reps: 8, rir: 2, warmup: true, done: true },
   ];
-  assert.equal(LaidDupPlan.estimate([w], "bench"), 126.7);
+  assert.equal(LaidDupPlan.estimate([w], "bench"), 128);
   assert.equal(LaidDupPlan.estimate([w], "squat"), null);
-  assert.deepEqual(LaidDupPlan.estimates([w], "2026-11-16"), { squat: null, bench: 126.7, deadlift: null, ohp: null });
+  assert.deepEqual(LaidDupPlan.estimates([w], "2026-11-16"), { squat: null, bench: 128, deadlift: null, ohp: null });
   assert.equal(LaidDupPlan.estimates([w], "2027-06-16").bench, null, "за полгода назад старше — не считается");
 });
 
@@ -381,8 +381,8 @@ test("R10-REQ04: «Можно обновить максимум» — от 5 % �
   assert.equal(LaidDupPlan.suggestion(p, [doneAt("2026-11-10", [set(83.9, 1)])], "2026-11-12").length, 0);
   const found = LaidDupPlan.suggestion(p, [doneAt("2026-11-10", [set(90, 1)])], "2026-11-12")[0];
   assert.deepEqual([found.lift, found.from, found.estimate, found.to], ["bench", 80, 90, 90]);
-  // 100 × 8 → 126,7: предлагается 125 (вниз до 2,5), а не 126,7
-  assert.equal(LaidDupPlan.suggestion(p, [doneAt("2026-11-10", [set(100, 8)])], "2026-11-12")[0].to, 125);
+  // 100 × 8 → 128: предлагается 127.5 (вниз до 2,5), а не 128
+  assert.equal(LaidDupPlan.suggestion(p, [doneAt("2026-11-10", [set(100, 8)])], "2026-11-12")[0].to, 127.5);
   // старше 28 дней — не свежие подходы
   assert.equal(LaidDupPlan.suggestion(p, [doneAt("2026-09-01", [set(100, 1)])], "2026-11-12").length, 0);
   // подходы до действующей настройки (обновление с недели 2) не считаются

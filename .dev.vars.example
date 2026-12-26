@@ -1,0 +1,4 @@
+# OpenUI Gateway (Thesys) configuration for local Cloudflare Workers dev
+# Create key with: npx @openuidev/cli@latest generate-api-key --file .dev.vars
+THESYS_API_KEY=
+OPENUI_MODEL=google/gemini-4-hydrogen-free

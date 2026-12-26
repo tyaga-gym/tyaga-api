@@ -38,6 +38,7 @@
     "deploy:cloud": "wrangler deploy --config wrangler.production.jsonc"
   },
   "dependencies": {
+    "@openuidev/lang-core": "^1.4.2",
     "@tyaga-app/core": "file:../tyaga-core"
   },
   "devDependencies": {

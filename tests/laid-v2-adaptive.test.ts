@@ -328,7 +328,7 @@ test("DUP v2: omitted energy evidence uses the conservative unknown state", () =
 test("DUP v2: deficit requires two strong confirmations and never rounds above the cap", () => {
   const r = newCycle()[1], p = r.periodization!;
   const options = { energyStatus: "deficit" as const };
-  const a = prescribedTop(r, "2026-12-22", 3), b = prescribedTop(r, "2026-12-29", 4);
+  const a = prescribedTop(r, "2026-12-22", 2.5), b = prescribedTop(r, "2026-12-29", 4);
   assert.equal(LaidDupPlan.autoMaxes(p, [a, b], b.date, options), null);
   const pair = [prescribedTop(r, a.date, 4), b];
   assert.equal(LaidDupPlan.autoMaxes(p, pair, b.date, options)?.maxes.bench, 109);

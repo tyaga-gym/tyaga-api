@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CATALOG_V3 } from "@tyaga-app/core/data/catalog-v3";
+import { OneRepMaxFormulas } from "@tyaga-app/core/domain/OneRepMaxFormulas";
 import {
   DEFAULT_SETTINGS,
   EXERCISES,
@@ -225,12 +226,16 @@ test("e1RM uses eligible recorded weight and per-dumbbell semantics, excludes wa
   assert.equal(estimatedOneRepMax(set({ reps: 1 }), we), 60);
   assert.equal(estimatedOneRepMax(set({ reps: 13 }), we), null);
   assert.equal(estimatedOneRepMax(set({ warmup: true }), we), null);
-  assert.equal(estimatedOneRepMax(set(), we), 80);
+  assert.ok(
+    Math.abs(
+      estimatedOneRepMax(set(), we)! - OneRepMaxFormulas.anchoredE1rm(60, 10),
+    ) < 0.001,
+  );
   const db = sample("incline-db", { weight: 20 });
   assert.ok(
     Math.abs(
       estimatedOneRepMax(db.exercises[0].sets[0], db.exercises[0])! -
-        26.6666667,
+        OneRepMaxFormulas.anchoredE1rm(20, 10),
     ) < 0.001,
   );
 });
