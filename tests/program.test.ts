@@ -152,7 +152,7 @@ test("ориентиры недели считаются из самой про�
     planned.reduce(
       (sum, e) =>
         sum +
-        (exerciseById(e.exerciseId)!.primary.includes(zone as never)
+        (exerciseById(e.exerciseId)!.primary.includes(zone as never) && !(e.exerciseId === "bench" && zone === "triceps")
           ? e.sets.filter((s) => !s.warmup).length
           : 0),
       0,
@@ -162,15 +162,15 @@ test("ориентиры недели считаются из самой про�
   // A set can serve more than one zone, so the sum is never below the work done.
   const total = Object.values(goals).reduce((a, b) => a + b, 0);
   assert.ok(total >= planned.reduce((n, e) => n + e.sets.length, 0));
-  // Not the 13-row table from programma-v2: the app counts every press as a
-  // direct triceps set, so the derived targets are what the plan really asks of
-  // the same model the coverage report uses.
+  // Три подхода обычного жима входят в объём трицепса как косвенные, но не в цель прямых.
+  const completed = TrainingProgram.programV2().map(r => performed(new TrainingProgram(r), WEEK0));
+  for (const row of muscleLoad(completed)) assert.equal(row.direct, goals[row.id], row.name);
   assert.deepEqual(goals, {
     chest: 16,
     back: 29,
     shoulders: 24,
     biceps: 14,
-    triceps: 29,
+    triceps: 26,
     quads: 13,
     hamstrings: 6,
     glutes: 10,
