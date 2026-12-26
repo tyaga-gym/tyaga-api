@@ -1,3 +1,4 @@
+import { RESTORE_BASELINE, RESTORE_UNDO } from "./RestoreIdentity";
 import { InputError, object, str } from "./validation";
 
 export async function canonicalHash(value: unknown) {
@@ -76,13 +77,15 @@ export class ImportReceiptService {
     ).bind(this.owner, runId).all<ImportReceipt>();
     // One read per 80 workouts instead of one per receipt keeps a year-long run
     // far from the Worker subrequest ceiling.
-    const currentRows = new Map<string, { payload: string; revision: number }>();
+    const currentRows = new Map<string, { payload: string; revision: number; version_at: string | null }>();
     const liveIds = rows.results.filter((r) => r.active).map((r) => r.workout_id);
     for (let i = 0; i < liveIds.length; i += 80) {
       const slice = liveIds.slice(i, i + 80);
       const found = await this.db.prepare(
-        `SELECT id,payload,revision FROM workouts WHERE owner_id=? AND id IN (${slice.map(() => "?").join(",")})`,
-      ).bind(this.owner, ...slice).all<{ id: string; payload: string; revision: number }>();
+        `SELECT w.id,w.payload,w.revision,v.version_at FROM workouts w
+         LEFT JOIN sync_versions v ON v.owner_id=w.owner_id AND v.kind='workout' AND v.doc_id=w.id
+         WHERE w.owner_id=? AND w.id IN (${slice.map(() => "?").join(",")})`,
+      ).bind(this.owner, ...slice).all<{ id: string; payload: string; revision: number; version_at: string | null }>();
       for (const row of found.results) currentRows.set(row.id, row);
     }
     const statements: D1PreparedStatement[] = [];
@@ -114,6 +117,14 @@ export class ImportReceiptService {
            AND NOT EXISTS (SELECT 1 FROM workout_kudos WHERE workout_id=?) RETURNING id`,
         ).bind(this.owner, receipt.workout_id, receipt.revision, receipt.payload,
           this.owner, receipt.workout_id, runId, receipt.payload_hash, receipt.workout_id));
+        if (current.version_at === RESTORE_BASELINE) {
+          // Only the tombstone created by this successful DELETE, never one
+          // concurrently written by a different action (same SQLite batch).
+          statements.push(this.db.prepare(
+            `UPDATE sync_versions SET version_at=? WHERE changes()=1 AND owner_id=?
+             AND kind='workout' AND doc_id=? AND deleted=1`,
+          ).bind(RESTORE_UNDO, this.owner, receipt.workout_id));
+        }
         statements.push(this.db.prepare(
           `UPDATE workout_import_receipts SET active=0 WHERE owner_id=? AND workout_id=? AND run_id=?
            AND active=1 AND NOT EXISTS (SELECT 1 FROM workouts WHERE owner_id=? AND id=?)`,
