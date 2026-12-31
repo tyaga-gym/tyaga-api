@@ -27,7 +27,7 @@ function pearson(xs: number[], ys: number[]): number {
   return dx > 0 && dy > 0 ? num / Math.sqrt(dx * dy) : 0;
 }
 
-test("TC1: ExecutionProfile dynamics on leg press (low narrow vs high wide) in <1ms offline", () => {
+test("TC1: leg press stance alone neither removes the quadriceps nor adds a hip hinge", () => {
   const base = SEED_KINEMATICS_74.legpress;
   const lowDesc = KinematicMuscleSolver.applyExecutionProfile(base, { stance: "low narrow" });
   const highDesc = KinematicMuscleSolver.applyExecutionProfile(base, { stance: "high wide" });
@@ -40,10 +40,16 @@ test("TC1: ExecutionProfile dynamics on leg press (low narrow vs high wide) in <
   assert.equal(lowOut.muscles["rectus-femoris"]?.role, "stabilizer");
 
   assert.ok(highOut.primaryMuscles.includes("gluteus-maximus"));
-  assert.ok(highOut.primaryMuscles.includes("adductor-magnus"));
+  assert.equal(highOut.muscles["adductor-magnus"]?.role, "assistant");
   assert.equal(highOut.regions.glutes_stretched, 1.0);
-  assert.equal(highOut.regions.quads_vasti, 0.5);
-  assert.equal(highOut.regions.hams_hinge, 0.5);
+  assert.equal(highOut.regions.quads_vasti, 1);
+  assert.equal(highOut.regions.hams_hinge, undefined);
+  assert.equal(highDesc.geometry.stanceFootHeight, "high");
+  assert.equal(lowDesc.geometry.stanceFootHeight, "low");
+  assert.deepEqual(highOut.regions, lowOut.regions);
+  const deep = solver.solveKinematics(KinematicMuscleSolver.applyExecutionProfile(base, { pressDepth: "deep" }));
+  assert.equal(deep.regions.adductor_magnus, 1);
+  assert.equal(deep.regions.quads_vasti, 1);
 });
 
 test("TC2: ExecutionProfile dynamics on seated cable row (15° tucked vs 75° flared)", () => {

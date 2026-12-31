@@ -41,30 +41,42 @@ export class PreferencesRepository {
     updatedAt: number;
   }> {
     const v = object(input);
-    if (v.accountId !== undefined && v.accountId !== this.accountId) {
+    const raw = object(v.preferences !== undefined ? v.preferences : v);
+    // Старые запросы могли не указывать аккаунт, но для замеров (включая удаление) он обязателен.
+    if ((v.accountId !== undefined || raw.leverMeasurements !== undefined) && v.accountId !== this.accountId) {
       throw new AuthError("Аккаунт изменился. Обнови страницу.", 401);
     }
     let preferences: UserPreferencesPayload;
     try {
-      preferences = UserPreferences.normalize(v.preferences !== undefined ? v.preferences : v);
+      preferences = UserPreferences.normalize(raw);
     } catch (e) {
       throw new InputError(e instanceof Error ? e.message : "Проверь настройки зала");
     }
+    if (raw.leverMeasurements != null && (!preferences.leverMeasurements ||
+        Object.keys(raw.leverMeasurements).length !== Object.keys(preferences.leverMeasurements).length)) {
+      throw new InputError("Проверь замеры рычагов и голеностопа");
+    }
     const now = Date.now();
-    await this.db
+    // json_insert заполняет только отсутствующий ключ. JSON null уже задан и означает удаление.
+    // Решаем это в самом UPSERT, чтобы старый клиент не затёр параллельную запись замеров.
+    const saved = await this.db
       .prepare(
         `INSERT INTO user_preferences (user_id, payload, updated_at)
          VALUES (?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET
-           payload = excluded.payload,
-           updated_at = excluded.updated_at`,
+           payload = CASE WHEN json_type(user_preferences.payload, '$.leverMeasurements') IS NULL
+             THEN excluded.payload
+             ELSE json_insert(excluded.payload, '$.leverMeasurements', json_extract(user_preferences.payload, '$.leverMeasurements'))
+           END,
+           updated_at = excluded.updated_at
+         RETURNING payload`,
       )
       .bind(this.accountId, JSON.stringify(preferences), now)
-      .run();
-
+      .first<Pick<Row, "payload">>();
+    if (!saved) throw new Error("Не удалось записать настройки зала");
     return {
       accountId: this.accountId,
-      preferences,
+      preferences: UserPreferences.normalize(JSON.parse(saved.payload)),
       updatedAt: now,
     };
   }

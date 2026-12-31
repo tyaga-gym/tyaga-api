@@ -1,5 +1,5 @@
 import { MachineRepository } from "./MachineRepository";
-import { validMachine } from "./validation";
+import { validAgentExecution, validMachine } from "./validation";
 import { ChallengeRepository } from "./ChallengeRepository";
 import { DEFAULT_SETTINGS, type Workout } from "@tyaga-app/core/lib/model";
 import {
@@ -141,10 +141,7 @@ async function handleAuthorizedApi(
           queryText: str(body.queryText, 240, 1),
           locale: body.locale === "en" ? "en" : "ru",
           imageBase64: typeof body.imageBase64 === "string" ? body.imageBase64 : undefined,
-          executionProfile:
-            body.executionProfile && typeof body.executionProfile === "object"
-              ? (body.executionProfile as Record<string, unknown>)
-              : undefined,
+          executionProfile: body.executionProfile == null ? undefined : validAgentExecution(body.executionProfile),
           machineBrandHint:
             typeof body.machineBrandHint === "string" ? body.machineBrandHint.slice(0, 120) : undefined,
           userId: activeAccount.id,

@@ -1,5 +1,6 @@
 import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
 import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
+import type { ExecutionProfileV4 } from "@tyaga-app/core/domain/KinematicTypesV4";
 import { ExecutionProfile } from "@tyaga-app/core/domain/ExecutionProfile";
 import { MachineRegistry } from "@tyaga-app/core/domain/MachineRegistry";
 import type { MachineInstance, RoutineOccurrenceOverride, RoutinePeriodization, SetEntry } from "@tyaga-app/core/lib/types";
@@ -470,6 +471,17 @@ export function validMachine(value: unknown): MachineInstance {
   try { return MachineRegistry.parse(value); }
   catch (error) { throw new InputError(error instanceof Error ? error.message : "Проверь тренажёр"); }
 }
+export function validAgentExecution(value: unknown): ExecutionProfileV4 {
+  const input = object(value);
+  const { rom, ...profile } = validExecution(input);
+  if (rom === "custom") throw new InputError("Для этой амплитуды нет кинематической модели");
+  return {
+    ...profile,
+    ...(rom && { rom }),
+    ...(input.shoulderPlaneDeg !== undefined && { shoulderPlaneDeg: num(input.shoulderPlaneDeg, 0, 90) }),
+  };
+}
+
 export function validExecution(value: unknown) {
   try { return ExecutionProfile.parse(value); }
   catch (error) { throw new InputError(error instanceof Error ? error.message : "Проверь выполнение"); }
