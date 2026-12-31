@@ -1,5 +1,7 @@
 import { ownerWorkoutAliases, RESTORE_BASELINE } from "./RestoreIdentity";
 import { isCalendarDate } from "@tyaga-app/core/lib/calendar";
+import { canMarkPhase } from "@tyaga-app/core/domain/EffortPhase";
+import type { SetEntry } from "@tyaga-app/core/lib/types";
 import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
 import {
   InputError,
@@ -9,6 +11,7 @@ import {
   str,
   num,
   validCycle,
+  validHardestPhase,
   validMachine,
   validPeriodization,
   validRoutineOptions,
@@ -255,6 +258,10 @@ function validateWorkoutSyncPayload(id: string, rowDate: string, payload: Record
         if ((s.kind === "warmup" || s.kind === "reactivation") !== Boolean(s.warmup))
           throw new InputError("Тип подхода не совпадает с отметкой разминки");
       }
+      if (validHardestPhase(s.hardestPhase) && !canMarkPhase(s as SetEntry)) {
+        delete s.hardestPhase;
+        normalized = true;
+      }
       if (s.timing !== undefined) {
         const cleanTiming = SessionTelemetry.normalizeSetTiming(s.timing);
         if (cleanTiming) s.timing = cleanTiming;
@@ -305,6 +312,7 @@ function validateRoutineSyncPayload(id: string, payload: Record<string, unknown>
       num(s.reps, 0, 200, true);
       if (typeof s.done !== "boolean" || typeof s.warmup !== "boolean")
         throw new InputError("Проверь отметки подхода в программе");
+      if (validHardestPhase(s.hardestPhase)) delete s.hardestPhase;
       if (s.rir !== null && s.rir !== undefined) num(s.rir, 0, 10);
     }
   }

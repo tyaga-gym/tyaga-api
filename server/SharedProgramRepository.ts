@@ -29,6 +29,9 @@ type MemberRow = {
 
 const VALID_KINDS = new Set<SharedProgramKind>(["laid_dup", "template", "routine", "custom"]);
 
+// Program payloads are free-form JSON. Never share a private observation, even from a legacy payload.
+const omitEffortPhase = (key: string, value: unknown) => key === "hardestPhase" ? undefined : value;
+
 export class SharedProgramRepository {
   private initialized = false;
 
@@ -110,7 +113,7 @@ export class SharedProgramRepository {
     return rows.map((row) => {
       let payload: SharedProgramPayload;
       try {
-        payload = JSON.parse(row.payload) as SharedProgramPayload;
+        payload = JSON.parse(row.payload, omitEffortPhase) as SharedProgramPayload;
       } catch {
         payload = {};
       }
@@ -146,7 +149,7 @@ export class SharedProgramRepository {
       }
     }
 
-    const payloadJson = JSON.stringify(raw.payload ?? {});
+    const payloadJson = JSON.stringify(raw.payload ?? {}, omitEffortPhase);
     if (payloadJson.length > 32_000) throw new InputError("Программа слишком большая");
 
     const id = crypto.randomUUID();

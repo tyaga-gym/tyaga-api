@@ -1,3 +1,4 @@
+import { canMarkPhase, isEffortPhase } from "@tyaga-app/core/domain/EffortPhase";
 import { LaidV2Log } from "@tyaga-app/core/domain/LaidV2Log";
 import { SessionTelemetry } from "@tyaga-app/core/domain/SessionTelemetry";
 import type { ExecutionProfileV4 } from "@tyaga-app/core/domain/KinematicTypesV4";
@@ -99,6 +100,12 @@ export function validOccurrenceOverrides(value: unknown): RoutineOccurrenceOverr
   }
   return overrides.sort((a, b) => a.from.localeCompare(b.from));
 }
+export function validHardestPhase(value: unknown) {
+  if (value === undefined) return;
+  if (!isEffortPhase(value)) throw new InputError("Проверь отметку самой трудной части повтора");
+  return value;
+}
+
 export function validWorkout(
   value: unknown,
   options: {
@@ -257,6 +264,8 @@ export function validWorkout(
         set.kind = s.kind;
         if ((set.kind === "warmup" || set.kind === "reactivation") !== set.warmup) throw new InputError("Тип подхода не совпадает с отметкой разминки");
       }
+      const phase = validHardestPhase(s.hardestPhase);
+      if (phase && canMarkPhase(set)) set.hardestPhase = phase;
       if (s.performedSides !== undefined) {
         if (exercise.recording.laterality !== "unilateral" || !isChoice(s.performedSides, ["both", "left", "right"])) throw new InputError("Проверь стороны подхода");
         set.performedSides = s.performedSides;
@@ -436,7 +445,7 @@ export function validRoutine(
     ...(overrides.length ? { occurrenceOverrides: overrides } : {}),
     exercises: exercises.map((e) => ({
       ...e,
-      sets: e.sets.map(({ laidV2: _laidV2, timing: _timing, ...s }) => ({ ...s, done: false })),
+      sets: e.sets.map(({ laidV2: _laidV2, timing: _timing, hardestPhase: _phase, ...s }) => ({ ...s, done: false })),
     })),
     restSeconds: num(v.restSeconds, 15, 600, true),
     progression: v.progression,
