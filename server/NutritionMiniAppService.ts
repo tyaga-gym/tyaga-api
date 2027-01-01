@@ -13,7 +13,15 @@ import {
   type NeatLevel,
   type NutritionProfile,
 } from "@tyaga-app/core/domain/AdaptiveNutritionEngine";
-import { buildDynamicDayBudget } from "@tyaga-app/core/domain/NutritionAnalyticsEngine";
+import {
+  buildDynamicDayBudget,
+  computeBodyAssessment,
+  DAY_TYPE_META,
+} from "@tyaga-app/core/domain/NutritionAnalyticsEngine";
+import { StrengthTotal } from "@tyaga-app/core/domain/StrengthTotal";
+import { SupplementsStore, type SupplementsState } from "@tyaga-app/core/domain/Supplements";
+import { TrainingCalendar } from "@tyaga-app/core/domain/TrainingCalendar";
+import { UserPreferences } from "@tyaga-app/core/domain/UserPreferences";
 import {
   resolveCookingState,
   splitFoodSegments,
@@ -33,11 +41,12 @@ import {
   type NutritionSourceType,
 } from "@tyaga-app/core/domain/NutritionVerifier";
 import { addCalendarDays, isCalendarDate } from "@tyaga-app/core/lib/calendar";
-import type { Workout } from "@tyaga-app/core/lib/types";
+import type { Routine, Workout } from "@tyaga-app/core/lib/types";
 import type { Env } from "./env";
 import { anonymizeUserHash, FoodAiPipeline, hasTextAiProvider } from "./FoodAiPipeline";
 import { FoodCatalogService } from "./FoodCatalogService";
 import { NutritionSyncV2Repository } from "./NutritionSyncV2Repository";
+import { PreferencesRepository } from "./PreferencesRepository";
 import { InputError } from "./validation";
 
 const MAX_PHOTO_BYTES = 400_000;
@@ -265,27 +274,134 @@ async function loadAccount(db: D1Database, userId: string): Promise<LoadedAccoun
   };
 }
 
+interface ResolvedDayContext {
+  dayType: DupDayType;
+  autoDayType: DupDayType;
+  overridden: boolean;
+  overrideReason: string | null;
+  status: "completed" | "planned" | "cancelled" | "manual_training" | "rest";
+  workoutName: string | null;
+  exercisesCount: number;
+  plannedSets: number;
+}
+
 async function resolveDayType(
   db: D1Database,
   userId: string,
   platformId: string,
   dateIso: string,
-): Promise<{ dayType: DupDayType; overridden: boolean }> {
-  const override = await db
-    .prepare("SELECT day_type FROM daily_daytype_overrides WHERE user_id = ? AND log_date = ?")
-    .bind(userId, dateIso)
-    .first<{ day_type: string }>()
-    .catch(() => null);
+  preloadedRoutines?: readonly Routine[],
+  preloadedDayWorkouts?: readonly Workout[],
+): Promise<ResolvedDayContext> {
+  const [override, routinesRaw, workoutsRaw] = await Promise.all([
+    db
+      .prepare("SELECT day_type, reason FROM daily_daytype_overrides WHERE user_id = ? AND log_date = ?")
+      .bind(userId, dateIso)
+      .first<{ day_type: string; reason: string | null }>()
+      .catch(() => null),
+    preloadedRoutines
+      ? Promise.resolve(null)
+      : db
+          .prepare("SELECT payload FROM routines WHERE owner_id IN (?, ?)")
+          .bind(platformId, userId)
+          .all<{ payload: string }>()
+          .catch(() => ({ results: [] as Array<{ payload: string }> })),
+    preloadedDayWorkouts
+      ? Promise.resolve(null)
+      : db
+          .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
+          .bind(platformId, userId, dateIso)
+          .all<{ payload: string }>()
+          .catch(() => ({ results: [] as Array<{ payload: string }> })),
+  ]);
+
+  const routines: readonly Routine[] =
+    preloadedRoutines ??
+    (routinesRaw?.results ?? [])
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload) as Routine;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Routine => Boolean(x));
+
+  const dayWorkouts: readonly Workout[] =
+    preloadedDayWorkouts ??
+    (workoutsRaw?.results ?? [])
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload) as Workout;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Workout => Boolean(x));
+
+  const scheduledSlots = TrainingCalendar.onDate(routines, dateIso);
+  const autoDayType = classifyTrainingDayFromWorkouts(dateIso, dayWorkouts, routines, false);
+
+  const primaryWorkout = dayWorkouts[0] ?? null;
+  const primaryRoutine = scheduledSlots[0]?.routine ?? null;
+  const workoutName = primaryWorkout?.name ?? primaryRoutine?.name ?? null;
+  const exercisesCount = primaryWorkout
+    ? (primaryWorkout.exercises?.length ?? 0)
+    : primaryRoutine
+      ? (primaryRoutine.exercises?.length ?? 0)
+      : 0;
+  const plannedSets = primaryWorkout
+    ? (primaryWorkout.exercises ?? []).reduce(
+        (sum, ex) => sum + (ex.sets ?? []).filter((s) => !s.warmup && s.kind !== "warmup" && s.done !== false).length,
+        0,
+      )
+    : primaryRoutine
+      ? (primaryRoutine.exercises ?? []).reduce((sum, ex) => sum + Math.max(1, (ex.sets ?? []).length || 3), 0)
+      : 0;
+
   if (override?.day_type && VALID_DUP_DAY_TYPES.has(override.day_type as DupDayType)) {
-    return { dayType: override.day_type as DupDayType, overridden: true };
+    const active = override.day_type as DupDayType;
+    const isCancelled =
+      active === "rest" && (autoDayType !== "rest" || override.reason === "workout_cancelled");
+    const status: ResolvedDayContext["status"] = isCancelled
+      ? "cancelled"
+      : active !== "rest" && autoDayType === "rest"
+        ? "manual_training"
+        : primaryWorkout
+          ? "completed"
+          : primaryRoutine
+            ? "planned"
+            : active === "rest"
+              ? "rest"
+              : "manual_training";
+    return {
+      dayType: active,
+      autoDayType,
+      overridden: true,
+      overrideReason: override.reason ?? null,
+      status,
+      workoutName,
+      exercisesCount,
+      plannedSets,
+    };
   }
-  const rows = await db
-    .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
-    .bind(platformId, userId, dateIso)
-    .all<{ payload: string }>()
-    .catch(() => ({ results: [] as Array<{ payload: string }> }));
-  const workouts = rows.results.map((r) => JSON.parse(r.payload) as Workout);
-  return { dayType: classifyTrainingDayFromWorkouts(dateIso, workouts, [], false), overridden: false };
+
+  const status: ResolvedDayContext["status"] = primaryWorkout
+    ? "completed"
+    : primaryRoutine && autoDayType !== "rest"
+      ? "planned"
+      : "rest";
+
+  return {
+    dayType: autoDayType,
+    autoDayType,
+    overridden: false,
+    overrideReason: null,
+    status,
+    workoutName,
+    exercisesCount,
+    plannedSets,
+  };
 }
 
 async function loadWeighIns(db: D1Database, userId: string, platformId: string) {
@@ -338,36 +454,88 @@ export class NutritionMiniAppService {
     const clock = localClockInTimeZone(nowMs, acc.timeZone);
     const date = requestedDate && isCalendarDate(requestedDate) ? requestedDate : clock.dateIso;
 
-    const [entries, existingAgg, recentFoodsRaw, resolvedDay, weighIns, logRows] = await Promise.all([
-      this.syncRepo.listDayEntries(date),
-      this.syncRepo.getDailyAggregate(date),
-      this.syncRepo.listRecentFrequentFoods(12),
-      resolveDayType(this.env.DB, this.userId, acc.platformId, date),
-      loadWeighIns(this.env.DB, this.userId, acc.platformId),
-      this.env.DB.prepare(
-        `SELECT log_date, calories_kcal, protein_g, fat_g, carbs_g, day_type, partial_log, day_closed,
-                day_status, var_rand_day, sd_corr_day, photo_kcal_share
-         FROM daily_nutrition_logs
-         WHERE user_id = ? AND deleted_at_ms IS NULL
-         ORDER BY log_date ASC`,
-      )
-        .bind(this.userId)
-        .all<{
-          log_date: string;
-          calories_kcal: number;
-          protein_g: number | null;
-          fat_g: number | null;
-          carbs_g: number | null;
-          day_type: DupDayType;
-          partial_log: number;
-          day_closed: number;
-          day_status: DailyNutritionLog["dayStatus"];
-          var_rand_day: number;
-          sd_corr_day: number;
-          photo_kcal_share: number;
-        }>(),
-    ]);
+    const since90d = addCalendarDays(clock.dateIso, -90);
+    const since28d = addCalendarDays(clock.dateIso, -28);
+
+    const [entries, existingAgg, recentFoodsRaw, weighIns, logRows, routinesRows, recentWorkoutsRows, prefsResult] =
+      await Promise.all([
+        this.syncRepo.listDayEntries(date),
+        this.syncRepo.getDailyAggregate(date),
+        this.syncRepo.listRecentFrequentFoods(12),
+        loadWeighIns(this.env.DB, this.userId, acc.platformId),
+        this.env.DB.prepare(
+          `SELECT log_date, calories_kcal, protein_g, fat_g, carbs_g, day_type, partial_log, day_closed,
+                  day_status, var_rand_day, sd_corr_day, photo_kcal_share
+           FROM daily_nutrition_logs
+           WHERE user_id = ? AND deleted_at_ms IS NULL
+           ORDER BY log_date ASC`,
+        )
+          .bind(this.userId)
+          .all<{
+            log_date: string;
+            calories_kcal: number;
+            protein_g: number | null;
+            fat_g: number | null;
+            carbs_g: number | null;
+            day_type: DupDayType;
+            partial_log: number;
+            day_closed: number;
+            day_status: DailyNutritionLog["dayStatus"];
+            var_rand_day: number;
+            sd_corr_day: number;
+            photo_kcal_share: number;
+          }>(),
+        this.env.DB.prepare("SELECT payload FROM routines WHERE owner_id IN (?, ?)")
+          .bind(acc.platformId, this.userId)
+          .all<{ payload: string }>()
+          .catch(() => ({ results: [] as Array<{ payload: string }> })),
+        this.env.DB.prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date >= ?")
+          .bind(acc.platformId, this.userId, since90d)
+          .all<{ payload: string }>()
+          .catch(() => ({ results: [] as Array<{ payload: string }> })),
+        new PreferencesRepository(this.env.DB, this.userId).read().catch(() => ({
+          accountId: this.userId,
+          preferences: null,
+          updatedAt: null,
+        })),
+      ]);
+
+    const routines: Routine[] = routinesRows.results
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload) as Routine;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Routine => Boolean(x));
+
+    const recentWorkouts: Workout[] = recentWorkoutsRows.results
+      .map((r) => {
+        try {
+          return JSON.parse(r.payload) as Workout;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is Workout => Boolean(x));
+
+    const dayWorkouts = recentWorkouts.filter((w) => w.date === date);
+    const resolvedDay = await resolveDayType(
+      this.env.DB,
+      this.userId,
+      acc.platformId,
+      date,
+      routines,
+      dayWorkouts,
+    );
     const trainingDayType = resolvedDay.dayType;
+
+    const supplements: SupplementsState = prefsResult.preferences?.supplements ?? SupplementsStore.empty();
+    const supplementsSummary = SupplementsStore.summary(supplements, date);
+    const creatineWindow = SupplementsStore.detectCreatineWindow(supplements, clock.dateIso);
+    const effectiveCreatineStart = acc.creatineStartDate ?? creatineWindow.startDate;
+    const effectiveCreatineStop = acc.creatineStopDate ?? creatineWindow.stopDate;
 
     const dailyLog: DailyNutritionAggregate | null =
       existingAgg ??
@@ -394,8 +562,8 @@ export class NutritionMiniAppService {
       logs,
       acc.goalMode,
       clock.dateIso,
-      acc.creatineStartDate,
-      acc.creatineStopDate,
+      effectiveCreatineStart,
+      effectiveCreatineStop,
     );
     const checkIn = new NutritionPhaseController().computeWeeklyCheckIn(tdee, acc.profile, acc.goalMode, {
       previousTargetKcal: acc.targetKcal,
@@ -412,6 +580,30 @@ export class NutritionMiniAppService {
       dayType: trainingDayType,
       carbCyclingEnabled: acc.carbCyclingEnabled,
     });
+    const restBudget = buildDynamicDayBudget({
+      baseTargetKcal: acc.targetKcal,
+      tdeeKcal: tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
+      weightKg: activeWeightKg,
+      ffmKg: acc.ffmKg,
+      bmrKcal: acc.bmrKcal,
+      sex: acc.profile.sex,
+      goalMode: acc.goalMode,
+      dayType: "rest",
+      carbCyclingEnabled: acc.carbCyclingEnabled,
+    });
+    const trainingRefType: DupDayType =
+      resolvedDay.autoDayType !== "rest" ? resolvedDay.autoDayType : trainingDayType !== "rest" ? trainingDayType : "push";
+    const trainingBudget = buildDynamicDayBudget({
+      baseTargetKcal: acc.targetKcal,
+      tdeeKcal: tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
+      weightKg: activeWeightKg,
+      ffmKg: acc.ffmKg,
+      bmrKcal: acc.bmrKcal,
+      sex: acc.profile.sex,
+      goalMode: acc.goalMode,
+      dayType: trainingRefType,
+      carbCyclingEnabled: acc.carbCyclingEnabled,
+    });
     const macroTargets = new MacroPeriodizer().allocateDailyMacros(
       acc.targetKcal,
       activeWeightKg,
@@ -422,6 +614,32 @@ export class NutritionMiniAppService {
       tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
       acc.carbCyclingEnabled,
     );
+
+    const kcalDeltaFromRest = Math.round(budget.finalTargetKcal - restBudget.finalTargetKcal);
+    const remProtein = Math.max(0, Math.round(budget.targetMacros.proteinG - (dailyLog?.totals.proteinG ?? 0)));
+    const remCarbs = Math.max(0, Math.round(budget.targetMacros.carbsG - (dailyLog?.totals.carbsG ?? 0)));
+    const metaActive = DAY_TYPE_META[trainingDayType];
+
+    let coachingTipRu: string;
+    if (resolvedDay.status === "cancelled") {
+      coachingTipRu = `Тренировка на сегодня отменена — калории снижены до ${restBudget.finalTargetKcal} ккал (−${Math.max(0, trainingBudget.finalTargetKcal - restBudget.finalTargetKcal)} ккал), белок остаётся ${budget.targetMacros.proteinG} г для сохранения мышц.`;
+    } else if (trainingDayType !== "rest") {
+      coachingTipRu = `${metaActive.labelRu}${resolvedDay.workoutName ? ` («${resolvedDay.workoutName}»)` : ""}: бюджет повышен на +${Math.max(0, kcalDeltaFromRest)} ккал к дню отдыха. ${remProtein > 10 ? `До цели по белку ещё ${remProtein} г` : "Белок почти закрыт"}${remCarbs > 20 ? `, углеводов в запасе ${remCarbs} г под тренировку.` : "."}`;
+    } else {
+      coachingTipRu = `Сегодня день отдыха: калории и углеводы плавно снижены (${budget.finalTargetKcal} ккал), белок держим стабильным (${budget.targetMacros.proteinG} г) — мышцы восстанавливаются 24–48 часов.`;
+    }
+
+    const strengthSummary = StrengthTotal.fromWorkouts(recentWorkouts, acc.timeZone, activeWeightKg);
+    const workoutsLast28d = recentWorkouts.filter((w) => w.date >= since28d).length;
+    const bodyAssessment = computeBodyAssessment({
+      profile: acc.profile,
+      tdeeKcal: tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
+      sbdTotalKg: strengthSummary.totalKg,
+      squatE1rmKg: strengthSummary.lifts.squat.e1rmKg,
+      benchE1rmKg: strengthSummary.lifts.bench.e1rmKg,
+      deadliftE1rmKg: strengthSummary.lifts.deadlift.e1rmKg,
+      workoutsLast28d,
+    });
 
     const last7Days: Array<{ date: string; kcal: number; proteinG: number; dayStatus: string }> = [];
     const byDate = new Map(logs.map((l) => [l.date, l]));
@@ -442,12 +660,35 @@ export class NutritionMiniAppService {
       timeZone: acc.timeZone,
       trainingDayType,
       dayTypeOverridden: resolvedDay.overridden,
+      todayWorkout: {
+        status: resolvedDay.status,
+        name: resolvedDay.workoutName,
+        autoDayType: resolvedDay.autoDayType,
+        activeDayType: trainingDayType,
+        overridden: resolvedDay.overridden,
+        exercisesCount: resolvedDay.exercisesCount,
+        plannedSets: resolvedDay.plannedSets,
+        kcalDeltaFromRest,
+        trainingKcalIfActive: trainingBudget.finalTargetKcal,
+        restKcalIfCancelled: restBudget.finalTargetKcal,
+        coachingTipRu,
+      },
       targetKcal: acc.targetKcal,
       macroTargets: {
         ...macroTargets,
         fiberG: budget.targetMacros.fiberG,
       },
       budget,
+      bodyAssessment,
+      supplements,
+      supplementsSummary: {
+        total: supplementsSummary.total,
+        taken: supplementsSummary.taken,
+        percent: supplementsSummary.percent,
+        streak: supplementsSummary.streak,
+        stackCount: supplementsSummary.stackCount,
+      },
+      creatineWindow,
       account: {
         id: acc.id,
         displayName: acc.displayName,
@@ -473,8 +714,8 @@ export class NutritionMiniAppService {
         goalMode: acc.goalMode,
         carbCyclingEnabled: acc.carbCyclingEnabled,
         currentTargetKcal: acc.targetKcal,
-        creatineStartDate: acc.creatineStartDate,
-        creatineStopDate: acc.creatineStopDate,
+        creatineStartDate: effectiveCreatineStart,
+        creatineStopDate: effectiveCreatineStop,
       },
       tdee: {
         mode: tdee.mode,
@@ -1091,5 +1332,49 @@ export class NutritionMiniAppService {
 
     await this.env.DB.batch(stmts);
     return { ok: true, targetKcal: currentTargetKcal, goalMode };
+  }
+
+  async getSupplements() {
+    const acc = await loadAccount(this.env.DB, this.userId);
+    const today = localClockInTimeZone(Date.now(), acc.timeZone).dateIso;
+    const repo = new PreferencesRepository(this.env.DB, this.userId);
+    const current = await repo.read();
+    const supplements = current.preferences?.supplements ?? SupplementsStore.empty();
+    return {
+      supplements,
+      summary: SupplementsStore.summary(supplements, today),
+      creatineWindow: SupplementsStore.detectCreatineWindow(supplements, today),
+    };
+  }
+
+  async saveSupplements(rawSupplements: unknown) {
+    const acc = await loadAccount(this.env.DB, this.userId);
+    const today = localClockInTimeZone(Date.now(), acc.timeZone).dateIso;
+    const repo = new PreferencesRepository(this.env.DB, this.userId);
+    const existing = await repo.read();
+    const mergedPayload = UserPreferences.normalize({
+      ...(existing.preferences ?? {}),
+      supplements: rawSupplements,
+    });
+    const saved = await repo.save({ accountId: this.userId, preferences: mergedPayload });
+    const supplements = saved.preferences.supplements;
+    const creatineWindow = SupplementsStore.detectCreatineWindow(supplements, today);
+
+    // Sync detected creatine mask dates cleanly to nutrition_profiles
+    if (creatineWindow.startDate || creatineWindow.stopDate) {
+      await this.env.DB.prepare(
+        "UPDATE nutrition_profiles SET creatine_start_date = COALESCE(?, creatine_start_date), creatine_stop_date = ?, updated_at = ? WHERE user_id = ?",
+      )
+        .bind(creatineWindow.startDate, creatineWindow.stopDate, Date.now(), this.userId)
+        .run()
+        .catch(() => {});
+    }
+
+    return {
+      ok: true,
+      supplements,
+      summary: SupplementsStore.summary(supplements, today),
+      creatineWindow,
+    };
   }
 }

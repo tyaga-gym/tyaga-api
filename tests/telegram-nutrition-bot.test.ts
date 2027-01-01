@@ -1180,3 +1180,201 @@ test("dashboard honors day-type overrides, syncs main Tyaga weigh-ins/profile, r
     raw.close();
   }
 });
+
+test("Flagship v3: scheduled routine auto-detection, 1-tap cancel/restore workout, supplements sync, and AI chat actions", async () => {
+  const { raw, env } = await createEnv();
+  try {
+    // 1. Register main account
+    const regRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test" },
+        body: JSON.stringify({
+          email: "athlete@example.com",
+          password: "super-secure-password-123",
+          displayName: "Атлет",
+          timeZone: "Europe/Moscow",
+        }),
+      }),
+      env,
+    );
+    assert.equal(regRes.status, 201);
+    const setCookies = regRes.headers.getSetCookie?.() ?? [regRes.headers.get("Set-Cookie") ?? ""];
+    const cookie = setCookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
+    const regBody = (await regRes.json()) as { profile: { id: string } };
+    const mainId = regBody.profile.id;
+    const accRow = await env.DB.prepare("SELECT platform_id FROM accounts WHERE id = ?")
+      .bind(mainId)
+      .first<{ platform_id: string }>();
+    assert.ok(accRow?.platform_id);
+
+    // Insert a Monday (weekday=0) scheduled leg routine into routines under platform_id
+    const legRoutine = {
+      id: "r_legs_mon",
+      name: "Ноги и сила",
+      days: [0],
+      exercises: [
+        {
+          id: "ex_sq",
+          exerciseId: "squat",
+          sets: [
+            { weight: 120, reps: 5 },
+            { weight: 120, reps: 5 },
+            { weight: 120, reps: 5 },
+            { weight: 120, reps: 5 },
+          ],
+        },
+      ],
+    };
+    await env.DB.prepare(
+      "INSERT INTO routines (id, owner_id, payload, revision, updated_at) VALUES ('r_legs_mon', ?, ?, 1, '2027-01-01T08:00:00Z')",
+    )
+      .bind(accRow.platform_id, JSON.stringify(legRoutine))
+      .run();
+
+    // 2. Monday 2026-12-28 dashboard detects scheduled leg workout automatically
+    const monday = "2026-12-28";
+    const headers = { "Content-Type": "application/json", Origin: "https://tyaga.test", Cookie: cookie };
+    const d1 = (await (
+      await cloudWorker.fetch(new Request(`https://tyaga.test/api/v2/nutrition/dashboard?date=${monday}`, { headers }), env)
+    ).json()) as {
+      trainingDayType: string;
+      budget: { finalTargetKcal: number };
+      todayWorkout: {
+        status: string;
+        name: string | null;
+        kcalDeltaFromRest: number;
+        trainingKcalIfActive: number;
+        restKcalIfCancelled: number;
+      };
+      bodyAssessment: { bmi: number; goalPreviews: Array<{ goalMode: string; targetKcal: number }> };
+      supplementsSummary: { taken: number; total: number };
+      creatineWindow: { active: boolean };
+    };
+    assert.equal(d1.trainingDayType, "legs");
+    assert.equal(d1.todayWorkout.status, "planned");
+    assert.equal(d1.todayWorkout.name, "Ноги и сила");
+    assert.ok(d1.todayWorkout.kcalDeltaFromRest > 0);
+    assert.ok(d1.todayWorkout.trainingKcalIfActive > d1.todayWorkout.restKcalIfCancelled);
+    assert.equal(d1.bodyAssessment.goalPreviews.length, 5);
+
+    // 3. Cancel today's workout -> switches to rest day and lowers daily calories
+    const cancelRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/day-type-override", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ date: monday, dayType: "rest", reason: "workout_cancelled" }),
+      }),
+      env,
+    );
+    assert.equal(cancelRes.status, 200);
+    const d2 = (await (
+      await cloudWorker.fetch(new Request(`https://tyaga.test/api/v2/nutrition/dashboard?date=${monday}`, { headers }), env)
+    ).json()) as typeof d1;
+    assert.equal(d2.trainingDayType, "rest");
+    assert.equal(d2.todayWorkout.status, "cancelled");
+    assert.ok(d2.budget.finalTargetKcal < d1.budget.finalTargetKcal);
+
+    // 4. Restore today's workout -> returns to planned legs budget
+    const restoreRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/day-type-override", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ date: monday, action: "restore" }),
+      }),
+      env,
+    );
+    assert.equal(restoreRes.status, 200);
+    const d3 = (await (
+      await cloudWorker.fetch(new Request(`https://tyaga.test/api/v2/nutrition/dashboard?date=${monday}`, { headers }), env)
+    ).json()) as typeof d1;
+    assert.equal(d3.trainingDayType, "legs");
+    assert.equal(d3.todayWorkout.status, "planned");
+    assert.equal(d3.budget.finalTargetKcal, d1.budget.finalTargetKcal);
+
+    // 5. Save supplements (with creatine taken today) -> synced in dashboard & activates creatine mask
+    const supPut = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/supplements", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          supplements: {
+            stack: [
+              {
+                id: "creatine",
+                catalogId: "creatine",
+                name: "Креатин моногидрат",
+                category: "base",
+                dose: "5 г",
+                doseAmount: 5,
+                doseUnit: "г",
+                timing: "anytime",
+                note: "Ежедневно",
+                createdAt: "2026-12-28T09:00:00Z",
+              },
+            ],
+            logs: { [monday]: ["creatine"] },
+          },
+        }),
+      }),
+      env,
+    );
+    assert.equal(supPut.status, 200);
+    const d4 = (await (
+      await cloudWorker.fetch(new Request(`https://tyaga.test/api/v2/nutrition/dashboard?date=${monday}`, { headers }), env)
+    ).json()) as typeof d1;
+    assert.equal(d4.supplementsSummary.total, 1);
+    assert.equal(d4.supplementsSummary.taken, 1);
+    assert.equal(d4.creatineWindow.active, true);
+
+    // 6. AI Chat endpoint executes deterministic actions cleanly (no LLM keys required -> deterministic fallback)
+    const chatLogRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/ai-chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "200г гречки вареной", date: monday }),
+      }),
+      env,
+    );
+    assert.equal(chatLogRes.status, 200);
+    const chatLog = (await chatLogRes.json()) as {
+      ok: boolean;
+      replyRu: string;
+      executedActions: Array<{ kind: string }>;
+      dashboard: { entries: Array<{ id: string }>; todayWorkout: { status: string } };
+    };
+    assert.equal(chatLog.ok, true);
+    assert.ok(chatLog.executedActions.some((a) => a.kind === "log_food"));
+    assert.equal(chatLog.dashboard.entries.length, 1);
+
+    // AI Chat cancels today's workout
+    const chatCancelRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/ai-chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "отмени тренировку на сегодня", date: monday }),
+      }),
+      env,
+    );
+    assert.equal(chatCancelRes.status, 200);
+    const chatCancel = (await chatCancelRes.json()) as typeof chatLog;
+    assert.ok(chatCancel.executedActions.some((a) => a.kind === "set_day_type"));
+    assert.equal(chatCancel.dashboard.todayWorkout.status, "cancelled");
+
+    // AI Chat deletes last meal entry
+    const chatDelRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/ai-chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "удали последнюю запись", date: monday }),
+      }),
+      env,
+    );
+    assert.equal(chatDelRes.status, 200);
+    const chatDel = (await chatDelRes.json()) as typeof chatLog;
+    assert.ok(chatDel.executedActions.some((a) => a.kind === "delete_entry"));
+    assert.equal(chatDel.dashboard.entries.length, 0);
+  } finally {
+    raw.close();
+  }
+});

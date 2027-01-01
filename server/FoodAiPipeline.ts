@@ -1026,6 +1026,213 @@ export class FoodAiPipeline {
     return null;
   }
 
+  /**
+   * General JSON-mode chat completion reusing the full resilient fallback chain:
+   * Gemini -> OpenAI -> Neuroslop -> TokenRouter -> Liquid -> AetherAPI :free -> Manull -> Cloudflare Workers AI.
+   */
+  async completeJsonChat(input: {
+    systemPrompt: string;
+    messages: ReadonlyArray<{ role: "user" | "assistant"; content: string }>;
+    userHash: string;
+    maxTokens?: number;
+  }): Promise<{ parsed: Record<string, unknown>; providerModel: string; latencyMs: number } | null> {
+    if (!hasTextAiProvider(this.env)) return null;
+    const t0 = Date.now();
+    const maxTokens = input.maxTokens ?? 1100;
+    const trimmedMessages = input.messages.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.content.slice(0, 900),
+    }));
+
+    // Priority 1: Gemini
+    if (this.env.GEMINI_API_KEY) {
+      const model = this.env.GEMINI_MODEL ?? "gemini-3.1-flash-lite";
+      try {
+        const res = await this.fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.env.GEMINI_API_KEY}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              generationConfig: {
+                temperature: 0.2,
+                maxOutputTokens: maxTokens,
+                responseMimeType: "application/json",
+              },
+              systemInstruction: { parts: [{ text: input.systemPrompt }] },
+              contents: trimmedMessages.map((m) => ({
+                role: m.role === "assistant" ? "model" : "user",
+                parts: [{ text: m.content }],
+              })),
+            }),
+          },
+          10_000,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+          };
+          const parsed = extractJsonObject<Record<string, unknown>>(
+            data.candidates?.[0]?.content?.parts?.[0]?.text,
+          );
+          if (parsed) {
+            const latencyMs = Date.now() - t0;
+            await this.logUsage({
+              userHash: input.userHash,
+              channel: "llm_text",
+              providerModel: model,
+              cacheTier: "L4",
+              inputTokens: data.usageMetadata?.promptTokenCount ?? 0,
+              outputTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+              latencyMs,
+              verifierStatus: "PASS",
+            });
+            return { parsed, providerModel: model, latencyMs };
+          }
+        }
+      } catch {
+        // Fall through to fallback providers
+      }
+    }
+
+    // Priority 2–7: OpenAI + Neuroslop -> TokenRouter -> Liquid -> AetherAPI :free -> Manull
+    const chatProviders: Array<{
+      baseUrl: string;
+      apiKey?: string;
+      models: readonly string[];
+      timeoutMs: number;
+      label: string;
+    }> = [
+      {
+        baseUrl: this.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
+        apiKey: this.env.OPENAI_API_KEY,
+        models: [this.env.NUTRITION_LLM_MODEL ?? this.env.OPENAI_MODEL ?? "gpt-4o-mini"],
+        timeoutMs: 9000,
+        label: "openai",
+      },
+      {
+        baseUrl: "https://api.neuroslop.work/v1",
+        apiKey: this.env.NEUROSLOP_API_KEY,
+        models: ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "gemini-3.1-flash-lite"],
+        timeoutMs: 9000,
+        label: "neuroslop",
+      },
+      {
+        baseUrl: "https://api.tokenrouter.com/v1",
+        apiKey: this.env.TOKENROUTER_API_KEY,
+        models: ["deepseek/deepseek-v4.1-flash-1214-free"],
+        timeoutMs: 9000,
+        label: "tokenrouter",
+      },
+      {
+        baseUrl: "https://api.liquid.ai/openai/v1",
+        apiKey: this.env.LIQUID_API_KEY,
+        models: [this.env.LIQUID_CHAT_MODEL ?? "lfm2.5-24b-a2b"],
+        timeoutMs: 8000,
+        label: "liquid",
+      },
+      {
+        baseUrl: "https://api.aetherapi.dev/v1",
+        apiKey: this.env.AETHER_API_KEY,
+        models: ["qwen4-35b-a3b-free", "gemma-4-26b-a4b-it-free", "glm-5.3-flash-free"],
+        timeoutMs: 7000,
+        label: "aether",
+      },
+      {
+        baseUrl: "https://manull.click/free/v1",
+        apiKey: this.env.MANULL_API_KEY,
+        models: ["deepseek-v4.1-flash-1017"],
+        timeoutMs: 5000,
+        label: "manull",
+      },
+    ];
+
+    for (const spec of chatProviders) {
+      if (!spec.apiKey) continue;
+      const base = spec.baseUrl.replace(/\/+$/, "");
+      for (const model of spec.models) {
+        try {
+          const res = await this.fetchWithTimeout(
+            `${base}/chat/completions`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${spec.apiKey}`,
+              },
+              body: JSON.stringify({
+                model,
+                temperature: 0.2,
+                max_tokens: maxTokens,
+                messages: [
+                  { role: "system", content: input.systemPrompt },
+                  ...trimmedMessages,
+                ],
+              }),
+            },
+            spec.timeoutMs,
+          );
+          if (!res.ok) continue;
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string | null } }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
+          const parsed = extractJsonObject<Record<string, unknown>>(data.choices?.[0]?.message?.content);
+          if (parsed) {
+            const latencyMs = Date.now() - t0;
+            const providerModel = `${spec.label}/${model}`;
+            await this.logUsage({
+              userHash: input.userHash,
+              channel: "llm_text",
+              providerModel,
+              cacheTier: "L4",
+              inputTokens: data.usage?.prompt_tokens ?? 0,
+              outputTokens: data.usage?.completion_tokens ?? 0,
+              latencyMs,
+              verifierStatus: "PASS",
+            });
+            return { parsed, providerModel, latencyMs };
+          }
+        } catch {
+          // Try next fallback model/provider
+        }
+      }
+    }
+
+    // Priority 8: Cloudflare Workers AI
+    if (this.env.AI) {
+      const cfModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+      try {
+        const res = (await this.env.AI.run(cfModel as never, {
+          messages: [
+            { role: "system", content: input.systemPrompt },
+            ...trimmedMessages,
+          ],
+          temperature: 0.2,
+          max_tokens: maxTokens,
+        } as never)) as { response?: unknown };
+        const parsed = extractJsonObject<Record<string, unknown>>(res?.response ?? res);
+        if (parsed) {
+          const latencyMs = Date.now() - t0;
+          await this.logUsage({
+            userHash: input.userHash,
+            channel: "llm_text",
+            providerModel: cfModel,
+            cacheTier: "L4",
+            latencyMs,
+            verifierStatus: "PASS",
+            estimatedCostUsd: 0,
+          });
+          return { parsed, providerModel: cfModel, latencyMs };
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
   /** Ephemeral VLM photo analysis: Liquid d1.3 pre-gate -> Gemini Vision -> OpenAI Vision -> Liquid lfm3-vl-2b -> Workers AI Vision. */
   async analyzeFoodPhoto(
     photoBytes: ArrayBuffer,

@@ -31,6 +31,7 @@ import { BodyweightRepository } from "./BodyweightRepository";
 import { NutritionRepository } from "./NutritionRepository";
 import { NutritionSyncV2Repository, type UserFoodRecord, type UserRecipeRecord } from "./NutritionSyncV2Repository";
 import { NutritionMiniAppService } from "./NutritionMiniAppService";
+import { NutritionChatService } from "./NutritionChatService";
 import { PhotoSessionService } from "./PhotoSessionService";
 import { FoodCatalogService } from "./FoodCatalogService";
 import { TelegramLinkService } from "./TelegramLinkService";
@@ -776,9 +777,16 @@ async function handleAuthorizedApi(
       if (url.pathname === "/api/v2/nutrition/day-type-override" && request.method === "POST") {
         const body = object(await readJson());
         const logDate = str(body.date, 10, 10);
+        const now = Date.now();
+        if (body.action === "restore") {
+          await env.DB.prepare("DELETE FROM daily_daytype_overrides WHERE user_id = ? AND log_date = ?")
+            .bind(activeAccount.id, logDate)
+            .run();
+          notifyUserSync(env, executionCtx, activeAccount.id, now, "nutrition");
+          return json({ ok: true, logDate, restored: true });
+        }
         const dayType = str(body.dayType, 16, 1);
         const reason = typeof body.reason === "string" ? body.reason.slice(0, 120) : "user_confirmed";
-        const now = Date.now();
         await env.DB.batch([
           env.DB.prepare(
             `INSERT INTO daily_daytype_overrides (user_id, log_date, day_type, reason, confirmed_at_ms)
@@ -791,6 +799,34 @@ async function handleAuthorizedApi(
         ]);
         notifyUserSync(env, executionCtx, activeAccount.id, now, "nutrition");
         return json({ ok: true, logDate, dayType });
+      }
+      if (url.pathname === "/api/v2/nutrition/supplements") {
+        if (request.method === "GET") return json(await miniApp.getSupplements());
+        if (request.method === "PUT") {
+          const body = object(await readJson());
+          const out = await miniApp.saveSupplements(body.supplements ?? body);
+          notifyUserSync(env, executionCtx, activeAccount.id, Date.now(), "nutrition");
+          return json(out);
+        }
+        return json({ error: "Не найдено" }, 404);
+      }
+      if (url.pathname === "/api/v2/nutrition/ai-chat" && request.method === "POST") {
+        const body = object(await readJson());
+        const chatSvc = new NutritionChatService(env, activeAccount.id);
+        const history = Array.isArray(body.history)
+          ? (body.history as Array<{ role?: string; text?: string }>)
+              .filter((h) => (h.role === "user" || h.role === "assistant") && typeof h.text === "string")
+              .map((h) => ({ role: h.role as "user" | "assistant", text: String(h.text) }))
+          : undefined;
+        const out = await chatSvc.chat({
+          message: str(body.message, 900, 1),
+          history,
+          date: typeof body.date === "string" ? body.date : undefined,
+        });
+        if (out.executedActions.length > 0) {
+          notifyUserSync(env, executionCtx, activeAccount.id, Date.now(), "nutrition");
+        }
+        return json(out);
       }
       if (url.pathname === "/api/v2/nutrition/ui-prefs" && request.method === "PATCH") {
         const body = object(await readJson());
@@ -860,7 +896,9 @@ async function handleAuthorizedApi(
       }
       if (url.pathname === "/api/v2/nutrition/profile" && request.method === "PUT") {
         const body = object(await readJson());
-        return json(await miniApp.updateProfile(body));
+        const out = await miniApp.updateProfile(body);
+        notifyUserSync(env, executionCtx, activeAccount.id, Date.now(), "nutrition");
+        return json(out);
       }
       if (url.pathname === "/api/v2/nutrition/sync/pull" && request.method === "GET") {
         const afterSeq = Math.max(0, Number(url.searchParams.get("after_seq") ?? "0") || 0);

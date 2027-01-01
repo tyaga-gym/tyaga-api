@@ -456,6 +456,13 @@ export class AccountService {
       if (!updated) throw new AuthError("Профиль изменился на другом устройстве. Закрой окно и обнови страницу.", 409);
       const settings = await this.db.prepare("SELECT payload FROM settings WHERE owner_id = ?").bind(this.platformId).first<{ payload: string }>();
       if (settings) await this.db.prepare("UPDATE settings SET payload = json_set(payload, '$.timeZone', ?), revision = revision + 1 WHERE owner_id = ?").bind(timeZone, this.platformId).run();
+      if (mass !== null) {
+        await this.db
+          .prepare("UPDATE nutrition_profiles SET baseline_weight_kg = ?, updated_at = ? WHERE user_id = ?")
+          .bind(mass, Date.now(), current.id)
+          .run()
+          .catch(() => {});
+      }
       return this.reply({ profile: profile(updated) }, request);
     }
     if (path === "/api/auth/password" && request.method === "POST") {

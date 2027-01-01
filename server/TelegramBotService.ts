@@ -232,13 +232,29 @@ async function resolveDayType(db: D1Database, userId: string, dateIso: string): 
     .first<{ platform_id: string }>()
     .catch(() => null);
   const platformId = acc?.platform_id || userId;
-  const rows = await db
-    .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
-    .bind(platformId, userId, dateIso)
-    .all<{ payload: string }>()
-    .catch(() => ({ results: [] as Array<{ payload: string }> }));
+  const [rows, routineRows] = await Promise.all([
+    db
+      .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
+      .bind(platformId, userId, dateIso)
+      .all<{ payload: string }>()
+      .catch(() => ({ results: [] as Array<{ payload: string }> })),
+    db
+      .prepare("SELECT payload FROM routines WHERE owner_id IN (?, ?)")
+      .bind(platformId, userId)
+      .all<{ payload: string }>()
+      .catch(() => ({ results: [] as Array<{ payload: string }> })),
+  ]);
   const workouts = rows.results.map((r) => JSON.parse(r.payload) as Workout);
-  return classifyTrainingDayFromWorkouts(dateIso, workouts, [], false);
+  const routines = routineRows.results
+    .map((r) => {
+      try {
+        return JSON.parse(r.payload);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  return classifyTrainingDayFromWorkouts(dateIso, workouts, routines, false);
 }
 
 /** Calm 1-line coaching respecting ConflictArbiter priority P0..P3 and epistemic humility. */
