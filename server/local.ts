@@ -8,4 +8,6 @@ export default {
     if (headers.get('Origin') === 'http://localhost:5173' || headers.get('Origin') === 'http://127.0.0.1:5173') headers.set('Origin', new URL(request.url).origin);
     return worker.fetch(new Request(request, { headers }), env, ctx);
   },
+  queue: worker.queue,
+  scheduled: worker.scheduled,
 };

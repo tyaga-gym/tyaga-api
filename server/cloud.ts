@@ -13,7 +13,7 @@ const AUTH_POSTS = ["/api/auth/register", "/api/auth/login", "/api/auth/recover"
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "Authorization, Content-Type",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Expose-Headers": "X-Tyaga-Session",
   "Access-Control-Max-Age": "86400",
   Vary: "Origin",
@@ -130,6 +130,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/webhooks/telegram") return worker.fetch(request, env, ctx);
     if (!url.pathname.startsWith("/api/")) return worker.fetch(request, env, ctx);
     if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
     const origin = request.headers.get("Origin");
@@ -138,4 +139,6 @@ export default {
     if (!origin || origin === url.origin) return response;
     return withCors(response, true);
   },
+  queue: worker.queue,
+  scheduled: worker.scheduled,
 };

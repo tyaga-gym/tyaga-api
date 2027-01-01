@@ -2,3 +2,29 @@
 # Create key with: npx @openuidev/cli@latest generate-api-key --file .dev.vars
 THESYS_API_KEY=
 OPENUI_MODEL=google/gemini-4-hydrogen-free
+
+# Telegram Nutrition Bot configuration
+# Get token and username from @BotFather (username without @)
+TG_BOT_TOKEN=
+TG_BOT_USERNAME=
+# 32-64 random chars [A-Za-z0-9_-] for webhook header verification
+TG_WEBHOOK_SECRET=
+# Optional HTTPS URL for Telegram Mini App barcode scanner (e.g. https://your-worker.workers.dev/tg-miniapp)
+TG_MINI_APP_URL=
+
+# Optional external AI keys (Workers AI binding env.AI works as zero-key fallback in production)
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.1-flash-lite
+LIQUID_API_KEY=
+LIQUID_DECISION_MODEL=d1.3
+LIQUID_CHAT_MODEL=lfm2.5-24b-a2b
+# Optional self-hosted TinyASR HTTP sidecar (POST /transcribe?lang=ru)
+TINYASR_URL=
+ASSEMBLYAI_API_KEY=
+NEUROSLOP_API_KEY=
+TOKENROUTER_API_KEY=
+AETHER_API_KEY=
+MANULL_API_KEY=
+OPENAI_API_KEY=
+NUTRITION_LLM_MODEL=
+GROQ_API_KEY=
