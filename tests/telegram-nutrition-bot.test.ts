@@ -879,3 +879,123 @@ test("Full Mini App API flow via cloudWorker auto-creates shadow user and suppor
     raw.close();
   }
 });
+
+test("Strict workerd Illegal invocation guard: fetch is never invoked with a class instance as `this`", async () => {
+  const { raw, env } = await createEnv();
+  try {
+    env.NEUROSLOP_API_KEY = "neuro_test";
+    const calls: string[] = [];
+    const strictFetch = function (this: unknown, input: RequestInfo | URL): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("api.telegram.org")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("api.neuroslop.work")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      items: [{ name: "Омлет", grams: 180, state: "cooked_dry_heat", isHiddenFat: true, fallbackPer100g: { kcal: 160, proteinG: 11, fatG: 12, carbsG: 1 } }],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    } as typeof fetch;
+
+    await processTelegramUpdate(
+      {
+        update_id: 800,
+        message: {
+          message_id: 80,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 4242, type: "private" },
+          from: { id: 4242, first_name: "Test" },
+          text: "/start",
+        },
+      },
+      env,
+      strictFetch,
+    );
+    assert.ok(calls.some((u) => u.includes("/sendMessage")));
+
+    const ai = new FoodAiPipeline(env, strictFetch);
+    const res = await ai.decomposeFoodText("омлет из 3 яиц", "h_strict");
+    assert.equal(res?.providerModel, "neuroslop/deepseek-v4.1-flash-1214");
+  } finally {
+    raw.close();
+  }
+});
+
+test("AssemblyAI STT fallback and Neuroslop -> TokenRouter -> AetherAPI failover chain work cleanly", async () => {
+  const { raw, env } = await createEnv();
+  try {
+    env.ASSEMBLYAI_API_KEY = "aai_test";
+    env.NEUROSLOP_API_KEY = "neuro_test";
+    env.TOKENROUTER_API_KEY = "tr_test";
+    env.AETHER_API_KEY = "aether_test";
+    env.MANULL_API_KEY = "manull_test";
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === "https://api.assemblyai.com/v2/upload") {
+        return new Response(JSON.stringify({ upload_url: "https://cdn.assemblyai.com/audio/1" }), { status: 200 });
+      }
+      if (url === "https://api.assemblyai.com/v2/transcript") {
+        return new Response(JSON.stringify({ id: "tr_1", status: "queued" }), { status: 200 });
+      }
+      if (url === "https://api.assemblyai.com/v2/transcript/tr_1") {
+        return new Response(JSON.stringify({ id: "tr_1", status: "completed", text: "две котлеты с пюре" }), { status: 200 });
+      }
+      // Neuroslop & TokenRouter down -> AetherAPI :free answers
+      if (url.includes("api.neuroslop.work") || url.includes("api.tokenrouter.com")) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      if (url.includes("api.aetherapi.dev")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    items: [{ name: "Борщ", grams: 300, state: "cooked_boiled", isHiddenFat: false, fallbackPer100g: { kcal: 55, proteinG: 3, fatG: 2, carbsG: 6 } }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("bad", { status: 502 });
+    };
+
+    const ai = new FoodAiPipeline(env, fakeFetch);
+    const stt = await ai.transcribeVoice(new Uint8Array([1, 2, 3]).buffer, 5, "h_stt");
+    assert.equal(stt?.providerModel, "assemblyai/universal-2");
+    assert.equal(stt?.text, "две котлеты с пюре");
+
+    const txt = await ai.decomposeFoodText("тарелка борща", "h_fb");
+    assert.equal(txt?.providerModel, "aether/qwen4-35b-a3b-free");
+    assert.equal(txt?.items[0].name, "Борщ");
+  } finally {
+    raw.close();
+  }
+});

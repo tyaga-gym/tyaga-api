@@ -18,10 +18,15 @@ const OFF_CACHE_TTL_MS = 90 * 86_400_000;
 const OFF_TIMEOUT_MS = 2500;
 
 export class FoodCatalogService {
+  private readonly doFetch: typeof fetch;
+
   constructor(
     private readonly catalogDb: D1Database | undefined,
-    private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+    fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  ) {
+    this.doFetch = (input, init) =>
+      fetchImpl === globalThis.fetch ? globalThis.fetch(input, init) : fetchImpl(input, init);
+  }
 
   /** L1 -> L2 resolution (0 AI tokens). */
   async searchLocal(
@@ -262,7 +267,8 @@ export class FoodCatalogService {
     const timer = setTimeout(() => ctrl.abort(), OFF_TIMEOUT_MS);
     try {
       const url = `https://world.openfoodfacts.org/api/v2/product/${gs1.normalized}.json?fields=product_name_ru,product_name,brands,product_quantity,nutriments`;
-      const res = await this.fetchImpl(url, {
+      const fn = this.doFetch;
+      const res = await fn(url, {
         signal: ctrl.signal,
         headers: { "User-Agent": "TyagaNutritionBot/1.0 (+https://github.com/tyaga-gym)" },
       });

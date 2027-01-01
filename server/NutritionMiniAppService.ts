@@ -33,7 +33,7 @@ import {
 import { addCalendarDays, isCalendarDate } from "@tyaga-app/core/lib/calendar";
 import type { Workout } from "@tyaga-app/core/lib/types";
 import type { Env } from "./env";
-import { anonymizeUserHash, FoodAiPipeline } from "./FoodAiPipeline";
+import { anonymizeUserHash, FoodAiPipeline, hasTextAiProvider } from "./FoodAiPipeline";
 import { FoodCatalogService } from "./FoodCatalogService";
 import { NutritionSyncV2Repository } from "./NutritionSyncV2Repository";
 import { InputError } from "./validation";
@@ -157,7 +157,7 @@ export class NutritionMiniAppService {
   constructor(
     private readonly env: Env,
     private readonly userId: string,
-    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
   ) {}
 
   private get syncRepo() {
@@ -384,10 +384,7 @@ export class NutritionMiniAppService {
     }
 
     let usedAi = false;
-    if (
-      unresolved.length > 0 &&
-      (this.env.GEMINI_API_KEY || this.env.OPENAI_API_KEY || this.env.LIQUID_API_KEY || this.env.AI)
-    ) {
+    if (unresolved.length > 0 && hasTextAiProvider(this.env)) {
       usedAi = true;
       const userHash = await anonymizeUserHash(this.userId);
       const aiRes = await this.ai.decomposeFoodText(unresolved.join(", "), userHash, {

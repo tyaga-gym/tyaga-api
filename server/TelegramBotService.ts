@@ -41,7 +41,7 @@ import {
 import { addCalendarDays } from "@tyaga-app/core/lib/calendar";
 import type { Workout } from "@tyaga-app/core/lib/types";
 import type { Env } from "./env";
-import { anonymizeUserHash, FoodAiPipeline } from "./FoodAiPipeline";
+import { anonymizeUserHash, FoodAiPipeline, hasTextAiProvider } from "./FoodAiPipeline";
 import { FoodCatalogService } from "./FoodCatalogService";
 import { errorName, logEvent } from "./logger";
 import { NutritionSyncV2Repository } from "./NutritionSyncV2Repository";
@@ -324,7 +324,7 @@ export async function handleTelegramWebhook(
 export async function processTelegramUpdate(
   update: TelegramUpdate,
   env: Env,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
 ): Promise<void> {
   if (!env.TG_BOT_TOKEN) return;
   const links = new TelegramLinkService(env.DB);
@@ -1314,8 +1314,8 @@ async function handleFoodTextInput(
     }
   }
 
-  // L4 AI decomposition fallback only for unresolved segments (Gemini -> OpenAI -> Liquid -> Workers AI)
-  if (unresolved.length > 0 && (env.GEMINI_API_KEY || env.OPENAI_API_KEY || env.LIQUID_API_KEY || env.AI)) {
+  // L4 AI decomposition fallback only for unresolved segments (multi-provider chain)
+  if (unresolved.length > 0 && hasTextAiProvider(env)) {
     const aiMealSlot: MealSlot =
       classified && classified.mealSlot !== "other" && classified.mealSlotConfidence >= 0.70
         ? classified.mealSlot
@@ -1771,7 +1771,7 @@ async function handleCallback(
 export async function runTelegramNutritionCron(
   env: Env,
   nowMs = Date.now(),
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
 ): Promise<{ cleanedUpdates: number; autoClosedDays: number; promotedProducts: number; remindersSent: number }> {
   // 1. Batch-clean old processed update_ids (>7d)
   const delRes = await env.DB.prepare(

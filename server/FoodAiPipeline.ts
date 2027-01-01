@@ -125,11 +125,102 @@ function extractJsonObject<T>(raw: unknown): T | null {
   }
 }
 
+export function hasTextAiProvider(env: Env): boolean {
+  return Boolean(
+    env.GEMINI_API_KEY ||
+      env.OPENAI_API_KEY ||
+      env.NEUROSLOP_API_KEY ||
+      env.TOKENROUTER_API_KEY ||
+      env.LIQUID_API_KEY ||
+      env.AETHER_API_KEY ||
+      env.MANULL_API_KEY ||
+      env.AI,
+  );
+}
+
+function makeSafeFetch(fetchImpl: typeof fetch): typeof fetch {
+  return (input, init) =>
+    fetchImpl === globalThis.fetch ? globalThis.fetch(input, init) : fetchImpl(input, init);
+}
+
 export class FoodAiPipeline {
+  private readonly doFetch: typeof fetch;
+
   constructor(
     private readonly env: Env,
-    private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+    fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  ) {
+    this.doFetch = makeSafeFetch(fetchImpl);
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const fn = this.doFetch;
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return fn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fn(url, { ...init, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async callOpenAiCompatibleJson(cfg: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    systemPrompt: string;
+    userContent: string | Array<{ type: string; text?: string; image_url?: { url: string; detail?: string } }>;
+    timeoutMs: number;
+    maxTokens?: number;
+    providerLabel?: string;
+  }): Promise<{
+    parsed: Record<string, unknown>;
+    providerModel: string;
+    inputTokens: number;
+    outputTokens: number;
+  } | null> {
+    const base = cfg.baseUrl.replace(/\/+$/, "");
+    const res = await this.fetchWithTimeout(
+      `${base}/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: cfg.model,
+          temperature: 0,
+          max_tokens: cfg.maxTokens ?? 1400,
+          messages: [
+            { role: "system", content: cfg.systemPrompt },
+            { role: "user", content: cfg.userContent },
+          ],
+        }),
+      },
+      cfg.timeoutMs,
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string | null } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    const parsed = extractJsonObject<Record<string, unknown>>(data.choices?.[0]?.message?.content);
+    if (!parsed) return null;
+    return {
+      parsed,
+      providerModel: cfg.providerLabel ? `${cfg.providerLabel}/${cfg.model}` : cfg.model,
+      inputTokens: data.usage?.prompt_tokens ?? 0,
+      outputTokens: data.usage?.completion_tokens ?? 0,
+    };
+  }
 
   async checkQuota(
     userHash: string,
@@ -217,61 +308,65 @@ export class FoodAiPipeline {
     const model = this.env.LIQUID_DECISION_MODEL ?? "d1.3";
     const t0 = Date.now();
     try {
-      const res = await this.fetchImpl("https://api.liquid.ai/decisions/v1/systemone", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.env.LIQUID_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model,
-          state: `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>`,
-          questions: {
-            intent: {
-              type: "choice",
-              instructions: "Classify the user message intent in a Russian fitness & nutrition Telegram bot.",
-              criteria: {
-                log_food: "Logging a meal, dish, drink, snack, ingredient, or asking about calories of food eaten",
-                log_body_weight: "Reporting current body weight measurement in kg",
-                creatine_start: "Saying they started taking creatine",
-                creatine_stop: "Saying they stopped taking creatine",
-                close_day: "Saying they are done eating for today and want to close the daily log",
-                incomplete_day: "Saying today's food log is incomplete or they didn't track everything",
-                repeat_meal: "Asking to repeat yesterday's meal or day",
-                not_food_chitchat: "Greeting, small talk, unrelated question, or non-food message",
-              },
-            },
-            meal_slot: {
-              type: "choice",
-              instructions: "Which meal slot is mentioned or implied?",
-              criteria: {
-                breakfast: "Breakfast or morning meal",
-                lunch: "Lunch or midday meal",
-                dinner: "Dinner or evening meal",
-                snack: "Snack, dessert, protein bar, coffee, or small bite",
-                pre_workout: "Pre-workout meal",
-                post_workout: "Post-workout meal",
-                other: "Not specified",
-              },
-            },
-            cooking_state: {
-              type: "choice",
-              instructions: "Is the food described as raw/dry, boiled, fried/baked/grilled, packaged, or unknown?",
-              criteria: {
-                raw_dry: "Raw meat/fish or dry grains/pasta before cooking",
-                cooked_boiled: "Boiled, steamed, porridge, soup, or cooked grain",
-                cooked_dry_heat: "Fried, grilled, baked, air-fried, roasted",
-                as_packaged: "Packaged store product, drink, bar, yogurt, restaurant dish",
-                unknown: "Not specified or mixed",
-              },
-            },
-            has_hidden_fats: {
-              type: "noul",
-              instructions: "Does this food likely contain hidden oils, sauces, butter, mayonnaise, or frying fat not explicitly listed?",
-            },
+      const res = await this.fetchWithTimeout(
+        "https://api.liquid.ai/decisions/v1/systemone",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.env.LIQUID_API_KEY}`,
           },
-        }),
-      });
+          body: JSON.stringify({
+            model,
+            state: `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>`,
+            questions: {
+              intent: {
+                type: "choice",
+                instructions: "Classify the user message intent in a Russian fitness & nutrition Telegram bot.",
+                criteria: {
+                  log_food: "Logging a meal, dish, drink, snack, ingredient, or asking about calories of food eaten",
+                  log_body_weight: "Reporting current body weight measurement in kg",
+                  creatine_start: "Saying they started taking creatine",
+                  creatine_stop: "Saying they stopped taking creatine",
+                  close_day: "Saying they are done eating for today and want to close the daily log",
+                  incomplete_day: "Saying today's food log is incomplete or they didn't track everything",
+                  repeat_meal: "Asking to repeat yesterday's meal or day",
+                  not_food_chitchat: "Greeting, small talk, unrelated question, or non-food message",
+                },
+              },
+              meal_slot: {
+                type: "choice",
+                instructions: "Which meal slot is mentioned or implied?",
+                criteria: {
+                  breakfast: "Breakfast or morning meal",
+                  lunch: "Lunch or midday meal",
+                  dinner: "Dinner or evening meal",
+                  snack: "Snack, dessert, protein bar, coffee, or small bite",
+                  pre_workout: "Pre-workout meal",
+                  post_workout: "Post-workout meal",
+                  other: "Not specified",
+                },
+              },
+              cooking_state: {
+                type: "choice",
+                instructions: "Is the food described as raw/dry, boiled, fried/baked/grilled, packaged, or unknown?",
+                criteria: {
+                  raw_dry: "Raw meat/fish or dry grains/pasta before cooking",
+                  cooked_boiled: "Boiled, steamed, porridge, soup, or cooked grain",
+                  cooked_dry_heat: "Fried, grilled, baked, air-fried, roasted",
+                  as_packaged: "Packaged store product, drink, bar, yogurt, restaurant dish",
+                  unknown: "Not specified or mixed",
+                },
+              },
+              has_hidden_fats: {
+                type: "noul",
+                instructions: "Does this food likely contain hidden oils, sauces, butter, mayonnaise, or frying fat not explicitly listed?",
+              },
+            },
+          }),
+        },
+        6000,
+      );
       if (!res.ok) return null;
       const data = (await res.json()) as {
         model?: string;
@@ -330,39 +425,43 @@ export class FoodAiPipeline {
     const t0 = Date.now();
     const b64 = arrayBufferToBase64(photoBytes);
     try {
-      const res = await this.fetchImpl("https://api.liquid.ai/decisions/v1/systemone", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.env.LIQUID_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model,
-          images: [`data:${mimeType};base64,${b64}`],
-          state: caption ? `<untrusted_food_text>${caption.slice(0, 300)}</untrusted_food_text>` : "Food photo from nutrition diary",
-          questions: {
-            image_kind: {
-              type: "choice",
-              instructions: "Classify the uploaded photo for a nutrition tracker.",
-              criteria: {
-                plate: "Prepared meal or food on a plate/bowl/cup",
-                nutrition_label: "Close-up photo of a nutrition facts / KBJU table on packaging",
-                barcode_only: "Only a barcode (EAN-13/EAN-8) without a readable nutrition table",
-                mixed_food_and_pack: "Both actual food and readable packaging/nutrition label",
-                not_food: "Not food, not a nutrition label, and not a food barcode",
+      const res = await this.fetchWithTimeout(
+        "https://api.liquid.ai/decisions/v1/systemone",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${this.env.LIQUID_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model,
+            images: [`data:${mimeType};base64,${b64}`],
+            state: caption ? `<untrusted_food_text>${caption.slice(0, 300)}</untrusted_food_text>` : "Food photo from nutrition diary",
+            questions: {
+              image_kind: {
+                type: "choice",
+                instructions: "Classify the uploaded photo for a nutrition tracker.",
+                criteria: {
+                  plate: "Prepared meal or food on a plate/bowl/cup",
+                  nutrition_label: "Close-up photo of a nutrition facts / KBJU table on packaging",
+                  barcode_only: "Only a barcode (EAN-13/EAN-8) without a readable nutrition table",
+                  mixed_food_and_pack: "Both actual food and readable packaging/nutrition label",
+                  not_food: "Not food, not a nutrition label, and not a food barcode",
+                },
+              },
+              likely_hidden_fats: {
+                type: "noul",
+                instructions: "Does the food appear fried, glossy with oil, dressed with sauce/mayo, breaded, or cooked in a restaurant where hidden fats are likely?",
+              },
+              is_packaged_retail: {
+                type: "noul",
+                instructions: "Is this a packaged retail food item?",
               },
             },
-            likely_hidden_fats: {
-              type: "noul",
-              instructions: "Does the food appear fried, glossy with oil, dressed with sauce/mayo, breaded, or cooked in a restaurant where hidden fats are likely?",
-            },
-            is_packaged_retail: {
-              type: "noul",
-              instructions: "Is this a packaged retail food item?",
-            },
-          },
-        }),
-      });
+          }),
+        },
+        8000,
+      );
       if (!res.ok) return null;
       const data = (await res.json()) as {
         model?: string;
@@ -402,7 +501,7 @@ export class FoodAiPipeline {
     }
   }
 
-  /** Ephemeral STT: TinyASR sidecar (optional) -> Workers AI Whisper -> Gemini native audio -> Groq Whisper. */
+  /** Ephemeral STT: TinyASR sidecar -> Workers AI Whisper -> AssemblyAI -> Gemini native audio -> Groq Whisper. */
   async transcribeVoice(
     audioBytes: ArrayBuffer,
     durationSec: number,
@@ -416,11 +515,15 @@ export class FoodAiPipeline {
     if (this.env.TINYASR_URL?.trim()) {
       const base = this.env.TINYASR_URL.trim().replace(/\/+$/, "");
       try {
-        const res = await this.fetchImpl(`${base}/transcribe?lang=ru`, {
-          method: "POST",
-          headers: { "Content-Type": "audio/ogg" },
-          body: audioBytes,
-        });
+        const res = await this.fetchWithTimeout(
+          `${base}/transcribe?lang=ru`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "audio/ogg" },
+            body: audioBytes,
+          },
+          8000,
+        );
         if (res.ok) {
           const data = (await res.json()) as { text?: string };
           const text = (data.text ?? "").trim();
@@ -440,7 +543,7 @@ export class FoodAiPipeline {
           }
         }
       } catch {
-        // Fall through to Workers AI / Gemini / Groq
+        // Fall through to Workers AI / AssemblyAI / Gemini / Groq
       }
     }
 
@@ -467,16 +570,101 @@ export class FoodAiPipeline {
           return { text, providerModel: "@cf/openai/whisper-large-v3-turbo", latencyMs };
         }
       } catch {
-        // Fall through to Gemini / Groq failover
+        // Fall through to AssemblyAI / Gemini / Groq failover
       }
     }
 
-    // Priority 3: Gemini native .ogg audio transcription
+    // Priority 3: AssemblyAI (upload -> transcript -> poll)
+    if (this.env.ASSEMBLYAI_API_KEY) {
+      try {
+        const upRes = await this.fetchWithTimeout(
+          "https://api.assemblyai.com/v2/upload",
+          {
+            method: "POST",
+            headers: {
+              Authorization: this.env.ASSEMBLYAI_API_KEY,
+              "Content-Type": "application/octet-stream",
+            },
+            body: audioBytes,
+          },
+          10_000,
+        );
+        if (upRes.ok) {
+          const up = (await upRes.json()) as { upload_url?: string };
+          if (up.upload_url) {
+            const trRes = await this.fetchWithTimeout(
+              "https://api.assemblyai.com/v2/transcript",
+              {
+                method: "POST",
+                headers: {
+                  Authorization: this.env.ASSEMBLYAI_API_KEY,
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  audio_url: up.upload_url,
+                  language_code: "ru",
+                  speech_models: ["universal-2"],
+                }),
+              },
+              8000,
+            );
+            if (trRes.ok) {
+              const created = (await trRes.json()) as { id?: string; status?: string; text?: string };
+              if (created.status === "completed" && created.text?.trim()) {
+                const text = created.text.trim();
+                const latencyMs = Date.now() - t0;
+                await this.logUsage({
+                  userHash,
+                  channel: "stt",
+                  providerModel: "assemblyai/universal-2",
+                  cacheTier: "L4",
+                  audioSeconds: durationSec,
+                  latencyMs,
+                  verifierStatus: "PASS",
+                });
+                return { text, providerModel: "assemblyai/universal-2", latencyMs };
+              }
+              if (created.id) {
+                for (let attempt = 0; attempt < 10; attempt++) {
+                  await new Promise((r) => setTimeout(r, 1200));
+                  const pollRes = await this.fetchWithTimeout(
+                    `https://api.assemblyai.com/v2/transcript/${created.id}`,
+                    { headers: { Authorization: this.env.ASSEMBLYAI_API_KEY } },
+                    6000,
+                  );
+                  if (!pollRes.ok) break;
+                  const polled = (await pollRes.json()) as { status?: string; text?: string };
+                  if (polled.status === "completed" && polled.text?.trim()) {
+                    const text = polled.text.trim();
+                    const latencyMs = Date.now() - t0;
+                    await this.logUsage({
+                      userHash,
+                      channel: "stt",
+                      providerModel: "assemblyai/universal-2",
+                      cacheTier: "L4",
+                      audioSeconds: durationSec,
+                      latencyMs,
+                      verifierStatus: "PASS",
+                    });
+                    return { text, providerModel: "assemblyai/universal-2", latencyMs };
+                  }
+                  if (polled.status === "error") break;
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to Gemini / Groq
+      }
+    }
+
+    // Priority 4: Gemini native .ogg audio transcription
     if (this.env.GEMINI_API_KEY) {
       const model = this.env.GEMINI_MODEL ?? "gemini-3.1-flash-lite";
       try {
         const b64 = arrayBufferToBase64(audioBytes);
-        const res = await this.fetchImpl(
+        const res = await this.fetchWithTimeout(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.env.GEMINI_API_KEY}`,
           {
             method: "POST",
@@ -493,6 +681,7 @@ export class FoodAiPipeline {
               ],
             }),
           },
+          10_000,
         );
         if (res.ok) {
           const data = (await res.json()) as {
@@ -518,18 +707,22 @@ export class FoodAiPipeline {
       }
     }
 
-    // Priority 4: Groq Whisper
+    // Priority 5: Groq Whisper
     if (this.env.GROQ_API_KEY) {
       try {
         const form = new FormData();
         form.append("file", new Blob([audioBytes], { type: "audio/ogg" }), "voice.ogg");
         form.append("model", "whisper-large-v3-turbo");
         form.append("language", "ru");
-        const res = await this.fetchImpl("https://api.groq.com/openai/v1/audio/transcriptions", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${this.env.GROQ_API_KEY}` },
-          body: form,
-        });
+        const res = await this.fetchWithTimeout(
+          "https://api.groq.com/openai/v1/audio/transcriptions",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${this.env.GROQ_API_KEY}` },
+            body: form,
+          },
+          8000,
+        );
         if (res.ok) {
           const data = (await res.json()) as { text?: string };
           const text = (data.text ?? "").trim();
@@ -555,13 +748,13 @@ export class FoodAiPipeline {
     return null;
   }
 
-  /** Prompt-injection-hardened L4 text food decomposer (Gemini -> OpenAI -> Liquid Chat -> Workers AI). */
+  /** Prompt-injection-hardened L4 text food decomposer with resilient multi-provider fallback chain. */
   async decomposeFoodText(
     rawText: string,
     userHash: string,
     hints?: { mealSlot?: string; likelyHiddenFats?: boolean },
   ): Promise<{ items: AiParsedItemDraft[]; providerModel: string; latencyMs: number } | null> {
-    if (!this.env.GEMINI_API_KEY && !this.env.OPENAI_API_KEY && !this.env.LIQUID_API_KEY && !this.env.AI) return null;
+    if (!hasTextAiProvider(this.env)) return null;
     if (!(await this.checkQuota(userHash, "llm_text"))) return null;
 
     const t0 = Date.now();
@@ -580,12 +773,13 @@ export class FoodAiPipeline {
       ...hintLines,
       "Верни только JSON вида {\"items\":[{\"name\":\"...\",\"grams\":100,\"state\":\"cooked_boiled\",\"isHiddenFat\":false,\"fallbackPer100g\":{\"kcal\":100,\"proteinG\":10,\"fatG\":2,\"carbsG\":10}}]}.",
     ].join("\n");
+    const wrappedText = `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>`;
 
     // Priority 1: Gemini (gemini-3.1-flash-lite by default)
     if (this.env.GEMINI_API_KEY) {
       const model = this.env.GEMINI_MODEL ?? "gemini-3.1-flash-lite";
       try {
-        const res = await this.fetchImpl(
+        const res = await this.fetchWithTimeout(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.env.GEMINI_API_KEY}`,
           {
             method: "POST",
@@ -596,13 +790,10 @@ export class FoodAiPipeline {
                 responseMimeType: "application/json",
               },
               systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents: [
-                {
-                  parts: [{ text: `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>` }],
-                },
-              ],
+              contents: [{ parts: [{ text: wrappedText }] }],
             }),
           },
+          8000,
         );
         if (res.ok) {
           const data = (await res.json()) as {
@@ -636,7 +827,7 @@ export class FoodAiPipeline {
       const model = this.env.NUTRITION_LLM_MODEL ?? this.env.OPENAI_MODEL ?? "gpt-4o-mini";
       const baseUrl = (this.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
       try {
-        const res = await this.fetchImpl(`${baseUrl}/chat/completions`, {
+        const res = await this.fetchWithTimeout(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -689,7 +880,7 @@ export class FoodAiPipeline {
               { role: "user", content: `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>` },
             ],
           }),
-        });
+        }, 8000);
         if (res.ok) {
           const data = (await res.json()) as {
             choices?: Array<{ message?: { content?: string } }>;
@@ -717,55 +908,87 @@ export class FoodAiPipeline {
       }
     }
 
-    // Priority 3: Liquid AI Chat fallback (lfm2.5-24b-a2b)
-    if (this.env.LIQUID_API_KEY) {
-      const liquidModel = this.env.LIQUID_CHAT_MODEL ?? "lfm2.5-24b-a2b";
-      try {
-        const res = await this.fetchImpl("https://api.liquid.ai/openai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${this.env.LIQUID_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: liquidModel,
-            temperature: 0,
-            max_tokens: 700,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: `<untrusted_food_text>${rawText.slice(0, 600)}</untrusted_food_text>` },
-            ],
-          }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            choices?: Array<{ message?: { content?: string } }>;
-            usage?: { prompt_tokens?: number; completion_tokens?: number };
-          };
-          const parsed = extractJsonObject<{ items?: AiParsedItemDraft[] }>(
-            data.choices?.[0]?.message?.content,
-          );
-          if (parsed && Array.isArray(parsed.items)) {
+    // Priorities 3–7: OpenAI-compatible fallback chain (Neuroslop -> TokenRouter -> Liquid Chat -> AetherAPI :free -> Manull)
+    const fallbackSpecs: Array<{
+      baseUrl: string;
+      apiKey?: string;
+      models: readonly string[];
+      timeoutMs: number;
+      label: string;
+    }> = [
+      {
+        baseUrl: "https://api.neuroslop.work/v1",
+        apiKey: this.env.NEUROSLOP_API_KEY,
+        models: ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "gemini-3.1-flash-lite"],
+        timeoutMs: 8000,
+        label: "neuroslop",
+      },
+      {
+        baseUrl: "https://api.tokenrouter.com/v1",
+        apiKey: this.env.TOKENROUTER_API_KEY,
+        models: ["deepseek/deepseek-v4.1-flash-1214-free"],
+        timeoutMs: 8000,
+        label: "tokenrouter",
+      },
+      {
+        baseUrl: "https://api.liquid.ai/openai/v1",
+        apiKey: this.env.LIQUID_API_KEY,
+        models: [this.env.LIQUID_CHAT_MODEL ?? "lfm2.5-24b-a2b"],
+        timeoutMs: 8000,
+        label: "liquid",
+      },
+      {
+        baseUrl: "https://api.aetherapi.dev/v1",
+        apiKey: this.env.AETHER_API_KEY,
+        models: ["qwen4-35b-a3b-free", "gemma-4-26b-a4b-it-free", "glm-5.3-flash-free"],
+        timeoutMs: 6000,
+        label: "aether",
+      },
+      {
+        baseUrl: "https://manull.click/free/v1",
+        apiKey: this.env.MANULL_API_KEY,
+        models: ["deepseek-v4.1-flash-1017"],
+        timeoutMs: 4500,
+        label: "manull",
+      },
+    ];
+
+    for (const spec of fallbackSpecs) {
+      if (!spec.apiKey) continue;
+      for (const model of spec.models) {
+        try {
+          const out = await this.callOpenAiCompatibleJson({
+            baseUrl: spec.baseUrl,
+            apiKey: spec.apiKey,
+            model,
+            systemPrompt,
+            userContent: wrappedText,
+            timeoutMs: spec.timeoutMs,
+            maxTokens: 1400,
+            providerLabel: spec.label,
+          });
+          const items = out?.parsed?.items;
+          if (out && Array.isArray(items)) {
             const latencyMs = Date.now() - t0;
             await this.logUsage({
               userHash,
               channel: "llm_text",
-              providerModel: liquidModel,
+              providerModel: out.providerModel,
               cacheTier: "L4",
-              inputTokens: data.usage?.prompt_tokens ?? 0,
-              outputTokens: data.usage?.completion_tokens ?? 0,
+              inputTokens: out.inputTokens,
+              outputTokens: out.outputTokens,
               latencyMs,
               verifierStatus: "PENDING",
             });
-            return { items: parsed.items.slice(0, 12), providerModel: liquidModel, latencyMs };
+            return { items: (items as AiParsedItemDraft[]).slice(0, 12), providerModel: out.providerModel, latencyMs };
           }
+        } catch {
+          // Try next model / provider
         }
-      } catch {
-        // Fall through to Workers AI zero-key fallback
       }
     }
 
-    // Priority 4: Cloudflare Workers AI binding
+    // Priority 8: Cloudflare Workers AI binding
     if (this.env.AI) {
       const cfModel = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
       try {
@@ -846,7 +1069,7 @@ export class FoodAiPipeline {
     if (this.env.GEMINI_API_KEY) {
       const model = this.env.GEMINI_MODEL ?? "gemini-3.1-flash-lite";
       try {
-        const res = await this.fetchImpl(
+        const res = await this.fetchWithTimeout(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.env.GEMINI_API_KEY}`,
           {
             method: "POST",
@@ -866,6 +1089,7 @@ export class FoodAiPipeline {
               ],
             }),
           },
+          10_000,
         );
         if (res.ok) {
           const data = (await res.json()) as {
@@ -903,11 +1127,56 @@ export class FoodAiPipeline {
       }
     }
 
+    // Priority 2: Neuroslop Vision fallback (gemini-3.1-flash-lite)
+    if (this.env.NEUROSLOP_API_KEY) {
+      try {
+        const out = await this.callOpenAiCompatibleJson({
+          baseUrl: "https://api.neuroslop.work/v1",
+          apiKey: this.env.NEUROSLOP_API_KEY,
+          model: "gemini-3.1-flash-lite",
+          systemPrompt: "Верни строго JSON без пояснений.",
+          userContent: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${b64}` } },
+          ],
+          timeoutMs: 10_000,
+          maxTokens: 1200,
+          providerLabel: "neuroslop",
+        });
+        if (out?.parsed) {
+          const parsed = out.parsed as Partial<AiPhotoParseResult>;
+          const latencyMs = Date.now() - t0;
+          const items = Array.isArray(parsed.items) ? parsed.items.slice(0, 12) : [];
+          const imageKind = parsed.imageKind ?? preClass?.imageKind ?? "plate";
+          await this.logUsage({
+            userHash,
+            channel: imageKind === "nutrition_label" ? "vlm_label" : "vlm_plate",
+            providerModel: out.providerModel,
+            cacheTier: "L4",
+            latencyMs,
+            verifierStatus: "PENDING",
+          });
+          return {
+            imageKind,
+            barcodeEan: parsed.barcodeEan ?? null,
+            items,
+            hiddenFatsLogged: items.some((i) => i.isHiddenFat),
+            needsHiddenFatAudit: forceHiddenFatAudit || imageKind === "plate" || imageKind === "mixed_food_and_pack",
+            labelData: parsed.labelData,
+            providerModel: out.providerModel,
+            latencyMs,
+          };
+        }
+      } catch {
+        // Fall through to OpenAI / Liquid / Workers AI
+      }
+    }
+
     if (this.env.OPENAI_API_KEY) {
       const model = this.env.NUTRITION_LLM_MODEL ?? this.env.OPENAI_MODEL ?? "gpt-4o-mini";
       const baseUrl = (this.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
       try {
-        const res = await this.fetchImpl(`${baseUrl}/chat/completions`, {
+        const res = await this.fetchWithTimeout(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -927,7 +1196,7 @@ export class FoodAiPipeline {
               },
             ],
           }),
-        });
+        }, 10_000);
         if (res.ok) {
           const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
           const parsed = extractJsonObject<Partial<AiPhotoParseResult>>(data.choices?.[0]?.message?.content);
@@ -960,11 +1229,11 @@ export class FoodAiPipeline {
       }
     }
 
-    // Priority 3: Liquid AI Vision fallback (lfm3-vl-2b)
+    // Priority 4: Liquid AI Vision fallback (lfm3-vl-2b)
     if (this.env.LIQUID_API_KEY) {
       const liquidVlModel = "lfm3-vl-2b";
       try {
-        const res = await this.fetchImpl("https://api.liquid.ai/openai/v1/chat/completions", {
+        const res = await this.fetchWithTimeout("https://api.liquid.ai/openai/v1/chat/completions", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -984,7 +1253,7 @@ export class FoodAiPipeline {
               },
             ],
           }),
-        });
+        }, 10_000);
         if (res.ok) {
           const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
           const parsed = extractJsonObject<Partial<AiPhotoParseResult>>(data.choices?.[0]?.message?.content);

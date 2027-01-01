@@ -18,6 +18,11 @@ export interface Env {
   LIQUID_DECISION_MODEL?: string;
   LIQUID_CHAT_MODEL?: string;
   TINYASR_URL?: string;
+  ASSEMBLYAI_API_KEY?: string;
+  NEUROSLOP_API_KEY?: string;
+  TOKENROUTER_API_KEY?: string;
+  AETHER_API_KEY?: string;
+  MANULL_API_KEY?: string;
   GROQ_API_KEY?: string;
   THESYS_API_KEY?: string;
   OPENUI_MODEL?: string;

@@ -169,14 +169,17 @@ export function escapeTelegramHtml(text: string): string {
 export class TelegramClient {
   private readonly baseUrl: string;
   private readonly fileBaseUrl: string;
+  private readonly doFetch: typeof fetch;
 
   constructor(
     private readonly token: string,
     private readonly onBotBlocked?: (chatId: number) => Promise<void> | void,
-    private readonly fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
   ) {
     this.baseUrl = `https://api.telegram.org/bot${token}`;
     this.fileBaseUrl = `https://api.telegram.org/file/bot${token}`;
+    this.doFetch = (input, init) =>
+      fetchImpl === globalThis.fetch ? globalThis.fetch(input, init) : fetchImpl(input, init);
   }
 
   private async callApi<T>(
@@ -185,7 +188,8 @@ export class TelegramClient {
     chatIdForBlock?: number,
   ): Promise<{ ok: boolean; result?: T; blocked?: boolean; status: number }> {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await this.fetchImpl(`${this.baseUrl}/${method}`, {
+      const fn = this.doFetch;
+      const res = await fn(`${this.baseUrl}/${method}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -308,7 +312,8 @@ export class TelegramClient {
     const info = await this.callApi<{ file_path?: string; file_size?: number }>("getFile", { file_id: fileId });
     if (!info.ok || !info.result?.file_path) return null;
     if ((info.result.file_size ?? 0) > maxBytes) return null;
-    const res = await this.fetchImpl(`${this.fileBaseUrl}/${info.result.file_path}`);
+    const fn = this.doFetch;
+    const res = await fn(`${this.fileBaseUrl}/${info.result.file_path}`);
     if (!res.ok) return null;
     const buf = await res.arrayBuffer();
     if (buf.byteLength > maxBytes) return null;
