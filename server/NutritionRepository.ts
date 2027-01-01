@@ -287,8 +287,19 @@ export class NutritionRepository {
     const state = this.parseState(input);
     const now = Date.now();
     const p = state.profile;
+    const incomingDates = new Set(state.logs.map((l) => l.date));
+    const existingManual = await this.db
+      .prepare(
+        "SELECT log_date FROM daily_nutrition_logs WHERE user_id = ? AND entries_count = 0",
+      )
+      .bind(this.accountId)
+      .all<{ log_date: string }>();
+    const manualDatesToRemove = existingManual.results
+      .map((r) => r.log_date)
+      .filter((d) => !incomingDates.has(d));
 
     // Profile upsert must come first and avoid INSERT OR REPLACE so daily_nutrition_logs FK doesn't cascade-delete unexpectedly.
+    // Safe v1 adapter: only remove omitted manual-only rows (entries_count = 0); NEVER wipe granular Telegram/v2 rows (entries_count > 0).
     const statements: D1PreparedStatement[] = [
       this.db
         .prepare(
@@ -340,14 +351,56 @@ export class NutritionRepository {
           now,
           now,
         ),
-      this.db.prepare("DELETE FROM daily_nutrition_logs WHERE user_id = ?").bind(this.accountId),
+      ...manualDatesToRemove.map((date) =>
+        this.db
+          .prepare(
+            "DELETE FROM daily_nutrition_logs WHERE user_id = ? AND log_date = ? AND entries_count = 0",
+          )
+          .bind(this.accountId, date),
+      ),
       ...state.logs.map((log) =>
         this.db
           .prepare(
             `INSERT INTO daily_nutrition_logs (
               id, user_id, log_date, calories_kcal, protein_g, fat_g, carbs_g,
-              day_type, partial_log, day_closed, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+              day_type, partial_log, day_closed, notes, entry_mode, entries_count,
+              day_status, revision, updated_at_ms, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'manual_override', 0, ?, 1, ?, ?, ?)
+            ON CONFLICT(user_id, log_date) DO UPDATE SET
+              calories_kcal = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.calories_kcal
+                ELSE excluded.calories_kcal
+              END,
+              protein_g = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.protein_g
+                ELSE excluded.protein_g
+              END,
+              fat_g = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.fat_g
+                ELSE excluded.fat_g
+              END,
+              carbs_g = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.carbs_g
+                ELSE excluded.carbs_g
+              END,
+              day_type = excluded.day_type,
+              partial_log = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.partial_log
+                ELSE excluded.partial_log
+              END,
+              day_closed = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.day_closed
+                ELSE excluded.day_closed
+              END,
+              revision = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.revision
+                ELSE daily_nutrition_logs.revision + 1
+              END,
+              updated_at_ms = CASE
+                WHEN daily_nutrition_logs.entries_count > 0 THEN daily_nutrition_logs.updated_at_ms
+                ELSE excluded.updated_at_ms
+              END,
+              updated_at = excluded.updated_at`,
           )
           .bind(
             `${this.accountId}:${log.date}`,
@@ -360,6 +413,8 @@ export class NutritionRepository {
             log.dayType ?? "push",
             log.partialLog ? 1 : 0,
             log.dayClosed && !log.partialLog ? 1 : 0,
+            log.partialLog ? "incomplete_explicit" : log.dayClosed ? "closed_explicit" : "open",
+            now,
             now,
             now,
           ),

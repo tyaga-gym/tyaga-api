@@ -2,6 +2,8 @@ import type { VerifierMode } from "./verifier";
 
 export interface Env {
   DB: D1Database;
+  CATALOG_DB?: D1Database;
+  NUTRITION_TG_QUEUE?: Queue<unknown>;
   ASSETS: Fetcher;
   AI?: Ai;
   REST_TIMER_DO?: DurableObjectNamespace;
@@ -9,9 +11,21 @@ export interface Env {
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_MODEL?: string;
+  NUTRITION_LLM_MODEL?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  LIQUID_API_KEY?: string;
+  LIQUID_DECISION_MODEL?: string;
+  LIQUID_CHAT_MODEL?: string;
+  TINYASR_URL?: string;
+  GROQ_API_KEY?: string;
   THESYS_API_KEY?: string;
   OPENUI_MODEL?: string;
   THESYS_BASE_URL?: string;
+  TG_BOT_TOKEN?: string;
+  TG_BOT_USERNAME?: string;
+  TG_WEBHOOK_SECRET?: string;
+  TG_MINI_APP_URL?: string;
   VERIFIER_MODE?: VerifierMode;
   VERIFIER_URL?: string;
   APP_ENV?: string;

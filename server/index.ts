@@ -29,6 +29,17 @@ import { MeetupRepository } from "./MeetupRepository";
 import { LiveRoomService } from "./LiveRoomService";
 import { BodyweightRepository } from "./BodyweightRepository";
 import { NutritionRepository } from "./NutritionRepository";
+import { NutritionSyncV2Repository, type UserFoodRecord, type UserRecipeRecord } from "./NutritionSyncV2Repository";
+import { NutritionMiniAppService } from "./NutritionMiniAppService";
+import { FoodCatalogService } from "./FoodCatalogService";
+import { TelegramLinkService } from "./TelegramLinkService";
+import {
+  handleTelegramWebhook,
+  processTelegramUpdate,
+  runTelegramNutritionCron,
+} from "./TelegramBotService";
+import { verifyMiniAppInitData, type TelegramUpdate } from "./TelegramClient";
+import type { FoodEntry } from "@tyaga-app/core/domain/NutritionVerifier";
 import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
 import { handleOpenUiCoach } from "./OpenUiCoachService";
@@ -76,6 +87,61 @@ export async function handleApi(
       return withReqId(
         json({ ok: false, db: "unavailable", verifierMode: resolveVerifierMode(env) }, 503),
       );
+    }
+  }
+  // Telegram webhook (authenticated via X-Telegram-Bot-Api-Secret-Token, before session auth)
+  if (url.pathname === "/webhooks/telegram" && request.method === "POST") {
+    return withReqId(await handleTelegramWebhook(request, env, executionCtx));
+  }
+  // Telegram Mini App initData HMAC-SHA256 verification -> issues a 24h session token (cookie + JSON)
+  if (url.pathname === "/api/v2/telegram/miniapp/auth" && request.method === "POST") {
+    try {
+      const payload = object(await readBody(request, preReadBody));
+      const initData = str(payload.initData, 4000, 10);
+      if (!env.TG_BOT_TOKEN) return withReqId(json({ error: "Telegram-бот не настроен" }, 503));
+      const check = await verifyMiniAppInitData(initData, env.TG_BOT_TOKEN);
+      if (!check.valid) return withReqId(json({ error: "Неверная подпись Telegram Mini App" }, 401));
+      const links = new TelegramLinkService(env.DB);
+      let link = await links.getActiveLinkByTelegramId(check.telegramUserId);
+      if (!link) {
+        link = await links.ensureShadowAccount(
+          check.telegramUserId,
+          check.telegramUserId,
+          check.firstName,
+          check.username,
+        );
+      }
+
+      const hex = (bytes: ArrayBuffer | Uint8Array) =>
+        [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const sha256Hex = async (val: string) =>
+        hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(val)));
+
+      const sessionToken = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const tokenHash = await sha256Hex(sessionToken);
+      const sid = (await sha256Hex(`sid:${tokenHash}`)).slice(0, 16);
+      const now = Date.now();
+      const ttlMs = 86_400_000;
+      const ua = (request.headers.get("User-Agent") ?? "TelegramMiniApp").slice(0, 200);
+      await env.DB.prepare(
+        "INSERT INTO sessions (token_hash, id, account_id, user_agent, last_seen_at, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+        .bind(tokenHash, sid, link.user_id, ua, now, now + ttlMs, now)
+        .run();
+
+      const res = json({ ok: true, accountId: link.user_id, telegramUserId: check.telegramUserId, sessionToken });
+      const out = new Response(res.body, res);
+      const maxAge = Math.floor(ttlMs / 1000);
+      if (url.protocol === "https:") {
+        out.headers.append("Set-Cookie", `__Host-tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${maxAge}`);
+        out.headers.append("Set-Cookie", `__Host-tyaga_embedded=${sessionToken}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`);
+      } else {
+        out.headers.append("Set-Cookie", `tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`);
+      }
+      return withReqId(out);
+    } catch (error) {
+      if (error instanceof InputError) return withReqId(json({ error: error.message }, 400));
+      return withReqId(json({ error: "Ошибка авторизации Mini App" }, 401));
     }
   }
   const userId = request.headers.get("oai-authenticated-user-id");
@@ -206,9 +272,165 @@ async function handleAuthorizedApi(
     if (url.pathname === "/api/nutrition" || url.pathname.startsWith("/api/nutrition/")) {
       const nutrition = new NutritionRepository(env.DB, activeAccount.id);
       if (url.pathname === "/api/nutrition" && request.method === "GET") return json(await nutrition.read());
-      if (url.pathname === "/api/nutrition" && request.method === "PUT") return json(await nutrition.save(await readJson()));
+      if (url.pathname === "/api/nutrition" && request.method === "PUT") {
+        const res = json(await nutrition.save(await readJson()));
+        const out = new Response(res.body, res);
+        out.headers.set("X-Tyaga-Sync-Deprecated", "v1");
+        return out;
+      }
       if (url.pathname === "/api/nutrition/checkins" && request.method === "GET") return json(await nutrition.listCheckins());
       if (url.pathname === "/api/nutrition/checkins" && request.method === "POST") return json(await nutrition.saveCheckin(await readJson()));
+      return json({ error: "Не найдено" }, 404);
+    }
+    if (url.pathname.startsWith("/api/v2/telegram/")) {
+      const links = new TelegramLinkService(env.DB);
+      if (url.pathname === "/api/v2/telegram/link-token" && request.method === "POST") {
+        return json(await links.createLinkToken(activeAccount.id, env.TG_BOT_USERNAME ?? "tyaga_nutrition_bot"));
+      }
+      if (url.pathname === "/api/v2/telegram/status" && request.method === "GET") {
+        const link = await links.getActiveLinkByUser(activeAccount.id);
+        return json({
+          linked: Boolean(link),
+          username: link?.telegram_username ?? null,
+          notificationsOptIn: link ? link.notifications_opt_in === 1 : false,
+          reminderLocalHhmm: link?.reminder_local_hhmm ?? "20:30",
+          isBotBlocked: link ? link.is_bot_blocked === 1 : false,
+          linkedAtMs: link?.linked_at_ms ?? null,
+        });
+      }
+      if (url.pathname === "/api/v2/telegram/link" && request.method === "DELETE") {
+        return json({ ok: await links.unlink(activeAccount.id) });
+      }
+      if (url.pathname === "/api/v2/telegram/notifications" && request.method === "PUT") {
+        const v = object(await readJson());
+        await links.updateNotifications(
+          activeAccount.id,
+          Boolean(v.optIn),
+          typeof v.reminderLocalHhmm === "string" ? v.reminderLocalHhmm : undefined,
+        );
+        return json({ ok: true });
+      }
+      return json({ error: "Не найдено" }, 404);
+    }
+    if (url.pathname.startsWith("/api/v2/nutrition/")) {
+      const syncV2 = new NutritionSyncV2Repository(env.DB, activeAccount.id);
+      const catalog = new FoodCatalogService(env.CATALOG_DB);
+      const miniApp = new NutritionMiniAppService(env, activeAccount.id);
+      if (url.pathname === "/api/v2/nutrition/dashboard" && request.method === "GET") {
+        const dateParam = url.searchParams.get("date") ?? undefined;
+        return json(await miniApp.getDashboard(dateParam));
+      }
+      if (url.pathname === "/api/v2/nutrition/quick-log" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await miniApp.quickLogText({
+            text: str(body.text, 600, 1),
+            date: typeof body.date === "string" ? body.date : undefined,
+            mealSlot: typeof body.mealSlot === "string" ? (body.mealSlot as FoodEntry["mealSlot"]) : undefined,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/photo-log" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await miniApp.photoLog({
+            imageBase64: str(body.imageBase64, 480_000, 10),
+            mimeType: typeof body.mimeType === "string" ? body.mimeType : undefined,
+            caption: typeof body.caption === "string" ? body.caption.slice(0, 300) : undefined,
+            date: typeof body.date === "string" ? body.date : undefined,
+            mealSlot: typeof body.mealSlot === "string" ? (body.mealSlot as FoodEntry["mealSlot"]) : undefined,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/day-status" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await miniApp.setDayStatus(
+            str(body.date, 10, 10),
+            str(body.status, 30, 1) as Parameters<NutritionMiniAppService["setDayStatus"]>[1],
+          ),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/repeat-yesterday" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await miniApp.repeatYesterday(
+            str(body.date, 10, 10),
+            typeof body.mealSlot === "string" ? (body.mealSlot as FoodEntry["mealSlot"]) : undefined,
+          ),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/weight" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await miniApp.logWeight({
+            weightKg: num(body.weightKg, 30, 300),
+            date: typeof body.date === "string" ? body.date : undefined,
+            note: typeof body.note === "string" ? body.note : undefined,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/profile" && request.method === "PUT") {
+        const body = object(await readJson());
+        return json(await miniApp.updateProfile(body));
+      }
+      if (url.pathname === "/api/v2/nutrition/sync/pull" && request.method === "GET") {
+        const afterSeq = Math.max(0, Number(url.searchParams.get("after_seq") ?? "0") || 0);
+        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") ?? "200") || 200));
+        return json(await syncV2.pull(afterSeq, limit));
+      }
+      if (url.pathname === "/api/v2/nutrition/sync/push" && request.method === "POST") {
+        const body = object(await readJson());
+        return json(
+          await syncV2.push({
+            entries: Array.isArray(body.entries) ? (body.entries as FoodEntry[]) : undefined,
+            userFoods: Array.isArray(body.userFoods) ? (body.userFoods as UserFoodRecord[]) : undefined,
+            userRecipes: Array.isArray(body.userRecipes) ? (body.userRecipes as UserRecipeRecord[]) : undefined,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v2/nutrition/entries" && request.method === "GET") {
+        const date = str(url.searchParams.get("date") ?? "", 10, 10);
+        return json({ entries: await syncV2.listDayEntries(date), dailyLog: await syncV2.getDailyAggregate(date) });
+      }
+      if (url.pathname === "/api/v2/nutrition/entries" && request.method === "POST") {
+        const body = object(await readJson());
+        const entries = Array.isArray(body.entries) ? (body.entries as FoodEntry[]) : [];
+        return json(await syncV2.insertEntries(entries));
+      }
+      if (url.pathname.startsWith("/api/v2/nutrition/entries/") && request.method === "PATCH") {
+        const entryId = str(decodeURIComponent(url.pathname.slice("/api/v2/nutrition/entries/".length)), 100, 1);
+        const body = object(await readJson());
+        if (body.action === "toggle_state") {
+          return json(await syncV2.toggleEntryRawCooked(entryId));
+        }
+        const grams = num(body.grams, 1, 3000);
+        return json(await syncV2.scaleEntryGrams(entryId, grams));
+      }
+      if (url.pathname.startsWith("/api/v2/nutrition/entries/") && request.method === "DELETE") {
+        const entryId = str(decodeURIComponent(url.pathname.slice("/api/v2/nutrition/entries/".length)), 100, 1);
+        return json({ dailyLogs: await syncV2.softDeleteEntries([entryId]) });
+      }
+      if (url.pathname === "/api/v2/nutrition/merge-resolve" && request.method === "POST") {
+        const body = object(await readJson());
+        const logDate = str(body.logDate, 10, 10);
+        const resolution = body.resolution === "add_items" ? "add_items" : "keep_manual";
+        return json({ dailyLog: await syncV2.resolveMergeAmbiguity(logDate, resolution) });
+      }
+      if (url.pathname === "/api/v2/nutrition/foods/search" && request.method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const ean = url.searchParams.get("ean") ?? "";
+        if (ean) return json(await catalog.lookupBarcode(ean, syncV2));
+        return json({ matches: await catalog.searchLocal(q, syncV2, 10) });
+      }
+      if (url.pathname === "/api/v2/nutrition/foods" && request.method === "PUT") {
+        const body = object(await readJson());
+        return json({ food: await syncV2.upsertUserFood(body as unknown as UserFoodRecord) });
+      }
+      if (url.pathname === "/api/v2/nutrition/recipes" && request.method === "PUT") {
+        const body = object(await readJson());
+        return json({ recipe: await syncV2.upsertUserRecipe(body as unknown as UserRecipeRecord) });
+      }
       return json({ error: "Не найдено" }, 404);
     }
     if (url.pathname === "/api/preferences") {
@@ -609,7 +831,9 @@ async function readBody(request: Request, preReadBody?: string) {
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/")) return handleApi(request, env, undefined, ctx);
+    if (url.pathname.startsWith("/api/") || url.pathname === "/webhooks/telegram") {
+      return handleApi(request, env, undefined, ctx);
+    }
     const response = await env.ASSETS.fetch(request);
     if (
       url.pathname === "/tyaga.apk" &&
@@ -624,18 +848,45 @@ export default {
         },
       });
     }
+    const isTgMiniApp = url.pathname === "/tg-miniapp" || url.searchParams.get("tg_miniapp") === "1";
     const headers = new Headers(response.headers);
     headers.set("X-Content-Type-Options", "nosniff");
-    headers.set("X-Frame-Options", "DENY");
+    if (!isTgMiniApp) {
+      headers.set("X-Frame-Options", "DENY");
+    }
     headers.set("Referrer-Policy", "same-origin");
     headers.set("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
+    const scriptSrc = isTgMiniApp
+      ? "script-src 'self' https://telegram.org"
+      : "script-src 'self'";
+    const frameAncestors = isTgMiniApp
+      ? "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+      : "frame-ancestors 'none'";
     headers.set(
       "Content-Security-Policy",
       // React style attributes use CSSOM and do not require 'unsafe-inline'. img-src keeps blob: for ShareStoryCardModal canvas export.
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+      `default-src 'self'; ${scriptSrc}; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; ${frameAncestors}`,
     );
-    headers.set("Permissions-Policy", "camera=(), geolocation=(), microphone=()");
+    headers.set(
+      "Permissions-Policy",
+      isTgMiniApp
+        ? "camera=(self), geolocation=(), microphone=()"
+        : "camera=(), geolocation=(), microphone=()",
+    );
     return new Response(response.body, { status: response.status, headers });
+  },
+  async queue(batch: MessageBatch<TelegramUpdate>, env: Env): Promise<void> {
+    for (const msg of batch.messages) {
+      try {
+        await processTelegramUpdate(msg.body, env);
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
+  },
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    await runTelegramNutritionCron(env);
   },
 };

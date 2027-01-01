@@ -34,6 +34,9 @@
     "test": "tsx --test tests/*.test.ts",
     "check:deps": "node scripts/check-deps.mjs",
     "preview:server": "wrangler dev --config wrangler.jsonc --ip 0.0.0.0",
+    "tg:poll": "node scripts/tg-poll.mjs",
+    "tg:setup": "node scripts/tg-setup.mjs",
+    "tg:seed-catalog": "tsx scripts/seed-catalog.mjs",
     "deploy:cloud:check": "wrangler deploy --dry-run --config wrangler.production.jsonc",
     "deploy:cloud": "wrangler deploy --config wrangler.production.jsonc"
   },
