@@ -999,3 +999,184 @@ test("AssemblyAI STT fallback and Neuroslop -> TokenRouter -> AetherAPI failover
     raw.close();
   }
 });
+
+test("dashboard honors day-type overrides, syncs main Tyaga weigh-ins/profile, recalculates goals, and guards handoff", async () => {
+  const { raw, env } = await createEnv();
+  try {
+    // 1. Register a REAL main Tyaga account through cloudWorker
+    const regRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test" },
+        body: JSON.stringify({
+          email: "main@example.com",
+          password: "super-secure-password-123",
+          displayName: "Дмитрий",
+          timeZone: "Europe/Moscow",
+        }),
+      }),
+      env,
+    );
+    assert.equal(regRes.status, 201);
+    const setCookies = regRes.headers.getSetCookie?.() ?? [regRes.headers.get("Set-Cookie") ?? ""];
+    const mainCookie = setCookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
+    const regBody = (await regRes.json()) as { profile: { id: string; revision: number } };
+    const mainId = regBody.profile.id;
+
+    // Look up main account's platform_id and insert a weigh-in into bodyweight_documents under platform_id
+    const accRow = await env.DB.prepare("SELECT platform_id FROM accounts WHERE id = ?")
+      .bind(mainId)
+      .first<{ platform_id: string }>();
+    assert.ok(accRow?.platform_id);
+    await env.DB.prepare(
+      "INSERT INTO bodyweight_documents (owner_id, doc_key, payload, revision, mutation_id, updated_at, deleted) VALUES (?, 'weight:2027-01-01', ?, 1, 'm1', '2027-01-01T08:00:00Z', 0)",
+    )
+      .bind(accRow.platform_id, JSON.stringify({ id: "w1", date: "2027-01-01", weightKg: 91.5, createdAt: 1 }))
+      .run();
+
+    // 2. Dashboard pulls weight (91.5 kg) & real displayName/email from main Tyaga
+    const dashRes1 = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/dashboard?date=2027-01-01", {
+        headers: { Cookie: mainCookie },
+      }),
+      env,
+    );
+    assert.equal(dashRes1.status, 200);
+    const dash1 = (await dashRes1.json()) as {
+      trainingDayType: string;
+      targetKcal: number;
+      macroTargets: { targetKcal: number; proteinG: number };
+      budget: { explanationRu: string; weeklyBaseKcal: number; finalTargetKcal: number };
+      profile: { weightKg: number; goalMode: string };
+      account: { displayName: string; email: string | null; isShadowAccount: boolean };
+    };
+    assert.equal(dash1.profile.weightKg, 91.5);
+    assert.equal(dash1.account.displayName, "Дмитрий");
+    assert.equal(dash1.account.email, "main@example.com");
+    assert.equal(dash1.account.isShadowAccount, false);
+    assert.equal(dash1.trainingDayType, "rest");
+    assert.ok(dash1.budget.explanationRu.length > 10);
+
+    // 3. Switching day type override to 'legs' immediately updates dashboard trainingDayType & targetKcal!
+    const ovRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/day-type-override", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test", Cookie: mainCookie },
+        body: JSON.stringify({ date: "2027-01-01", dayType: "legs", reason: "user_manual_switch" }),
+      }),
+      env,
+    );
+    assert.equal(ovRes.status, 200);
+
+    const dashRes2 = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/dashboard?date=2027-01-01", {
+        headers: { Cookie: mainCookie },
+      }),
+      env,
+    );
+    const dash2 = (await dashRes2.json()) as typeof dash1;
+    assert.equal(dash2.trainingDayType, "legs");
+    assert.ok(dash2.macroTargets.targetKcal > dash1.macroTargets.targetKcal);
+
+    // 4. Switching goalMode from maintenance -> cut automatically recalculates base targetKcal downward & raises protein!
+    const profRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test", Cookie: mainCookie },
+        body: JSON.stringify({ goalMode: "cut", heightCm: 185, ageYears: 30, weightKg: 91.5, autoCalculateTarget: true }),
+      }),
+      env,
+    );
+    assert.equal(profRes.status, 200);
+    const profBody = (await profRes.json()) as { ok: boolean; targetKcal: number; goalMode: string };
+    assert.equal(profBody.goalMode, "cut");
+    assert.ok(profBody.targetKcal < dash1.targetKcal);
+
+    const dashRes3 = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/dashboard?date=2027-01-01", {
+        headers: { Cookie: mainCookie },
+      }),
+      env,
+    );
+    const dash3 = (await dashRes3.json()) as typeof dash1;
+    assert.equal(dash3.profile.goalMode, "cut");
+    assert.ok(dash3.macroTargets.proteinG > dash1.macroTargets.proteinG);
+
+    // 5. Create a Telegram shadow account via Mini App auth, log a meal, and test non-destructive handoff + link-by-credentials
+    const { TelegramLinkService } = await import("../server/TelegramLinkService");
+    const { TelegramAuthService } = await import("../server/TelegramAuthService");
+    const links = new TelegramLinkService(env.DB);
+    const shadowLink = await links.ensureShadowAccount(777555, 777555, "TGUser", "tg_user");
+
+    // Issue a shadow Mini App session token
+    const shadowToken = "b".repeat(64);
+    const shadowHashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(shadowToken));
+    const shadowHash = [...new Uint8Array(shadowHashBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    await env.DB.prepare(
+      "INSERT INTO sessions (token_hash, id, account_id, user_agent, last_seen_at, expires_at, created_at) VALUES (?, 'sh1', ?, 'TMA', ?, ?, ?)",
+    )
+      .bind(shadowHash, shadowLink.user_id, Date.now(), Date.now() + 86_400_000, Date.now())
+      .run();
+
+    // Handoff from shadow while browser already holds mainCookie MUST return mode: "link_offer" (NOT overwrite!)
+    const handoffCreated = await new TelegramAuthService(env).createMiniAppHandoff(shadowLink.user_id, "https://tyaga.test");
+    const rawHandoffToken = handoffCreated.handoffUrl.split("#t=")[1];
+    const handoffRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/auth/telegram/handoff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test", Cookie: mainCookie },
+        body: JSON.stringify({ token: rawHandoffToken }),
+      }),
+      env,
+    );
+    assert.equal(handoffRes.status, 200);
+    const handoffData = (await handoffRes.json()) as { mode: string; shadowAccountId: string; profile: { id: string } };
+    assert.equal(handoffData.mode, "link_offer");
+    assert.equal(handoffData.shadowAccountId, shadowLink.user_id);
+    assert.equal(handoffData.profile.id, mainId);
+
+    // Direct in-Mini-App link-by-credentials binds TG 777555 -> mainId and returns a fresh session token!
+    const linkCredRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/telegram/link-by-credentials", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://tyaga.test",
+          Authorization: `Bearer ${shadowToken}`,
+        },
+        body: JSON.stringify({ email: "main@example.com", password: "super-secure-password-123" }),
+      }),
+      env,
+    );
+    assert.equal(linkCredRes.status, 200);
+    const linkCredData = (await linkCredRes.json()) as { ok: boolean; accountId: string; sessionToken: string };
+    assert.equal(linkCredData.ok, true);
+    assert.equal(linkCredData.accountId, mainId);
+    assert.match(linkCredData.sessionToken, /^[a-f0-9]{64}$/);
+
+    // Active TG link now belongs to mainId
+    const activeAfter = await links.getActiveLinkByTelegramId(777555);
+    assert.equal(activeAfter?.user_id, mainId);
+
+    // Logout removes session cleanly
+    const logoutRes = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/auth/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://tyaga.test", Cookie: mainCookie },
+        body: "{}",
+      }),
+      env,
+    );
+    assert.equal(logoutRes.status, 200);
+    const sessCheck = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/auth/session", {
+        headers: { Cookie: mainCookie },
+      }),
+      env,
+    );
+    const sessBody = (await sessCheck.json()) as { profile: unknown };
+    assert.equal(sessBody.profile, null);
+  } finally {
+    raw.close();
+  }
+});

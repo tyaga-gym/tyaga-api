@@ -6,12 +6,14 @@ import {
   AdaptiveTdeeEstimator,
   MacroPeriodizer,
   NutritionPhaseController,
+  PHASE_CONFIG,
   type DailyNutritionLog,
   type DupDayType,
   type GoalMode,
   type NeatLevel,
   type NutritionProfile,
 } from "@tyaga-app/core/domain/AdaptiveNutritionEngine";
+import { buildDynamicDayBudget } from "@tyaga-app/core/domain/NutritionAnalyticsEngine";
 import {
   resolveCookingState,
   splitFoodSegments,
@@ -69,29 +71,144 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+const VALID_DUP_DAY_TYPES = new Set<DupDayType>(["legs", "pull", "push", "rest", "deload"]);
+
+/** Deterministic physiological target kcal for a given goalMode + profile using PHASE_CONFIG & RED-S floor. */
+function computeGoalTargetKcal(
+  profile: NutritionProfile,
+  goalMode: GoalMode,
+  baseTdeeKcal: number,
+  bmrKcal: number,
+  ffmKg: number,
+  estimatedBfPct: number,
+): number {
+  const cfg = PHASE_CONFIG[goalMode];
+  const level = profile.trainingLevel ?? "intermediate";
+  const targetRatePct = cfg.ratePctByLevel[level];
+  let rawGoalDelta = ((targetRatePct / 100) * profile.weightKg * cfg.kcalPerKg) / 7;
+  if (goalMode === "recomp") {
+    const bfCut = profile.sex === "male" ? 16.0 : 25.0;
+    rawGoalDelta = estimatedBfPct > bfCut ? -150 : 0;
+  }
+  const goalDelta = Math.max(cfg.deltaBounds[0], Math.min(cfg.deltaBounds[1], rawGoalDelta));
+  const sessionsWk = profile.weeklyTrainingSessions ?? 4;
+  const netDailyEeeKcal = (3.2 * ffmKg * sessionsWk) / 7;
+  const eaFactor =
+    profile.sex === "female"
+      ? goalMode === "mini_cut"
+        ? 27.0
+        : 30.0
+      : goalMode === "mini_cut"
+        ? 22.0
+        : 25.0;
+  const eaFloor = eaFactor * ffmKg + netDailyEeeKcal;
+  const bmrFloor = 0.95 * bmrKcal;
+  const sexFloor = profile.sex === "male" ? 1500 : 1200;
+  const safetyFloorKcal = Math.ceil(Math.max(eaFloor, bmrFloor, sexFloor) / 10) * 10;
+  const rawTarget = Math.round((baseTdeeKcal + goalDelta) / 10) * 10;
+  return Math.max(safetyFloorKcal, rawTarget);
+}
+
 interface LoadedAccount {
+  id: string;
+  platformId: string;
+  displayName: string;
+  email: string;
+  isShadowAccount: boolean;
+  telegramUsername: string | null;
   timeZone: string;
   profile: NutritionProfile;
   goalMode: GoalMode;
+  carbCyclingEnabled: boolean;
   targetKcal: number;
   bmrKcal: number;
   ffmKg: number;
+  estimatedBfPct: number;
+  priorTdeeKcal: number;
   creatineStartDate: string | null;
   creatineStopDate: string | null;
+  latestWeighInKg: number | null;
+  latestWeighInDate: string | null;
+  recentWorkoutsPerWeek: number;
+  hasCustomNutritionProfile: boolean;
 }
 
 async function loadAccount(db: D1Database, userId: string): Promise<LoadedAccount> {
-  const acc = await db
-    .prepare("SELECT time_zone, body_mass_kg FROM accounts WHERE id = ?")
-    .bind(userId)
-    .first<{ time_zone: string; body_mass_kg: number | null }>();
-  const np = await db
-    .prepare("SELECT * FROM nutrition_profiles WHERE user_id = ?")
-    .bind(userId)
-    .first<Record<string, unknown>>();
+  const [acc, np, tgLink] = await Promise.all([
+    db
+      .prepare("SELECT id, platform_id, display_name, email, time_zone, body_mass_kg FROM accounts WHERE id = ?")
+      .bind(userId)
+      .first<{
+        id: string;
+        platform_id: string;
+        display_name: string;
+        email: string;
+        time_zone: string;
+        body_mass_kg: number | null;
+      }>(),
+    db
+      .prepare("SELECT * FROM nutrition_profiles WHERE user_id = ?")
+      .bind(userId)
+      .first<Record<string, unknown>>(),
+    db
+      .prepare("SELECT telegram_username FROM telegram_links WHERE user_id = ? AND revoked_at_ms IS NULL")
+      .bind(userId)
+      .first<{ telegram_username: string | null }>()
+      .catch(() => null),
+  ]);
 
+  const platformId = acc?.platform_id || userId;
   const timeZone = acc?.time_zone || "Europe/Moscow";
-  const weightKg = Number(np?.baseline_weight_kg ?? acc?.body_mass_kg ?? 80);
+  const todayIso = localClockInTimeZone(Date.now(), timeZone).dateIso;
+  const since28d = addCalendarDays(todayIso, -28);
+
+  const [latestWeights, recentWorkouts] = await Promise.all([
+    db
+      .prepare(
+        "SELECT doc_key, payload FROM bodyweight_documents WHERE owner_id IN (?, ?) AND doc_key LIKE 'weight:%' AND deleted = 0 ORDER BY doc_key DESC LIMIT 5",
+      )
+      .bind(platformId, userId)
+      .all<{ doc_key: string; payload: string }>()
+      .catch(() => ({ results: [] as Array<{ doc_key: string; payload: string }> })),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM workouts WHERE owner_id IN (?, ?) AND date >= ?")
+      .bind(platformId, userId, since28d)
+      .first<{ cnt: number }>()
+      .catch(() => ({ cnt: 0 })),
+  ]);
+
+  let latestWeighInKg: number | null = null;
+  let latestWeighInDate: string | null = null;
+  for (const row of latestWeights.results) {
+    try {
+      const p = JSON.parse(row.payload) as { date?: string; weightKg?: number; kg?: number };
+      const w = Number(p.weightKg ?? p.kg);
+      if (Number.isFinite(w) && w >= 30 && w <= 300) {
+        latestWeighInKg = Math.round(w * 10) / 10;
+        latestWeighInDate = p.date ?? row.doc_key.slice(7);
+        break;
+      }
+    } catch {
+      // Ignore malformed row
+    }
+  }
+
+  const recentWorkoutsPerWeek = Math.round(((Number(recentWorkouts?.cnt ?? 0) / 4) * 4)) / 4;
+  const hasCustomNutritionProfile = Boolean(np);
+  // Priority: latest weigh-in from main Tyaga -> main Tyaga account body_mass_kg -> nutrition baseline -> 80
+  const weightKg = Number(
+    latestWeighInKg ??
+      (acc?.body_mass_kg && acc.body_mass_kg >= 30 ? acc.body_mass_kg : null) ??
+      np?.baseline_weight_kg ??
+      80,
+  );
+  const weeklyTrainingSessions =
+    np?.weekly_training_sessions !== undefined && np?.weekly_training_sessions !== null
+      ? Number(np.weekly_training_sessions)
+      : recentWorkoutsPerWeek > 0
+        ? Math.max(1, Math.min(10, recentWorkoutsPerWeek))
+        : 4;
+
   const profile: NutritionProfile = {
     sex: (np?.sex as NutritionProfile["sex"]) ?? "male",
     ageYears: Number(np?.age_years ?? 28),
@@ -100,56 +217,99 @@ async function loadAccount(db: D1Database, userId: string): Promise<LoadedAccoun
     bodyFatPct: np?.body_fat_pct === null || np?.body_fat_pct === undefined ? null : Number(np.body_fat_pct),
     ffmFormula: (np?.ffm_formula as NutritionProfile["ffmFormula"]) ?? "janmahasatian",
     neatLevel: (np?.neat_level as NutritionProfile["neatLevel"]) ?? "moderate",
-    weeklyTrainingSessions: Number(np?.weekly_training_sessions ?? 4),
+    weeklyTrainingSessions,
     trainingLevel: (np?.training_level as NutritionProfile["trainingLevel"]) ?? "intermediate",
     longLevers: Number(np?.long_levers ?? 0) === 1,
   };
   const goalMode = (np?.goal_mode as GoalMode) ?? "maintenance";
+  const carbCyclingEnabled =
+    np?.carb_cycling_enabled === undefined || np?.carb_cycling_enabled === null
+      ? true
+      : Number(np.carb_cycling_enabled) === 1;
   const prior = new AdaptiveTdeeEstimator().estimatePriorTdee(profile);
-  const targetKcal = Math.round(Number(np?.current_target_kcal ?? prior.priorTdeeKcal));
+  const autoGoalTarget = computeGoalTargetKcal(
+    profile,
+    goalMode,
+    prior.priorTdeeKcal,
+    prior.bmrKcal,
+    prior.ffmKg,
+    prior.estimatedBfPct,
+  );
+  const targetKcal =
+    np?.current_target_kcal !== undefined && np?.current_target_kcal !== null
+      ? Math.round(Number(np.current_target_kcal))
+      : autoGoalTarget;
+  const email = acc?.email ?? "";
   return {
+    id: userId,
+    platformId,
+    displayName: acc?.display_name || "Атлет",
+    email,
+    isShadowAccount: !email || email.endsWith("@local.invalid"),
+    telegramUsername: tgLink?.telegram_username ?? null,
     timeZone,
     profile,
     goalMode,
+    carbCyclingEnabled,
     targetKcal,
     bmrKcal: prior.bmrKcal,
     ffmKg: prior.ffmKg,
+    estimatedBfPct: prior.estimatedBfPct,
+    priorTdeeKcal: prior.priorTdeeKcal,
     creatineStartDate: np?.creatine_start_date ? String(np.creatine_start_date) : null,
     creatineStopDate: np?.creatine_stop_date ? String(np.creatine_stop_date) : null,
+    latestWeighInKg,
+    latestWeighInDate,
+    recentWorkoutsPerWeek,
+    hasCustomNutritionProfile,
   };
 }
 
-async function resolveDayType(db: D1Database, userId: string, dateIso: string): Promise<DupDayType> {
-  const rows = await db
-    .prepare("SELECT payload FROM workouts WHERE owner_id = ? AND date = ?")
+async function resolveDayType(
+  db: D1Database,
+  userId: string,
+  platformId: string,
+  dateIso: string,
+): Promise<{ dayType: DupDayType; overridden: boolean }> {
+  const override = await db
+    .prepare("SELECT day_type FROM daily_daytype_overrides WHERE user_id = ? AND log_date = ?")
     .bind(userId, dateIso)
+    .first<{ day_type: string }>()
+    .catch(() => null);
+  if (override?.day_type && VALID_DUP_DAY_TYPES.has(override.day_type as DupDayType)) {
+    return { dayType: override.day_type as DupDayType, overridden: true };
+  }
+  const rows = await db
+    .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
+    .bind(platformId, userId, dateIso)
     .all<{ payload: string }>()
     .catch(() => ({ results: [] as Array<{ payload: string }> }));
   const workouts = rows.results.map((r) => JSON.parse(r.payload) as Workout);
-  return classifyTrainingDayFromWorkouts(dateIso, workouts, [], false);
+  return { dayType: classifyTrainingDayFromWorkouts(dateIso, workouts, [], false), overridden: false };
 }
 
-async function loadWeighIns(db: D1Database, userId: string) {
+async function loadWeighIns(db: D1Database, userId: string, platformId: string) {
   const rows = await db
     .prepare(
-      "SELECT payload FROM bodyweight_documents WHERE owner_id = ? AND doc_key LIKE 'weight:%' AND deleted = 0 ORDER BY doc_key ASC",
+      "SELECT payload, updated_at FROM bodyweight_documents WHERE owner_id IN (?, ?) AND doc_key LIKE 'weight:%' AND deleted = 0 ORDER BY doc_key ASC, updated_at ASC",
     )
-    .bind(userId)
-    .all<{ payload: string }>()
-    .catch(() => ({ results: [] as Array<{ payload: string }> }));
-  return rows.results
-    .map((r) => {
-      try {
-        const p = JSON.parse(r.payload) as { date?: string; weightKg?: number };
-        if (p.date && isCalendarDate(p.date) && typeof p.weightKg === "number" && p.weightKg > 0) {
-          return { date: p.date, weightKg: p.weightKg };
-        }
-      } catch {
-        // Ignore malformed row
+    .bind(platformId, userId)
+    .all<{ payload: string; updated_at: string }>()
+    .catch(() => ({ results: [] as Array<{ payload: string; updated_at: string }> }));
+  const byDate = new Map<string, number>();
+  for (const r of rows.results) {
+    try {
+      const p = JSON.parse(r.payload) as { date?: string; weightKg?: number; kg?: number };
+      const w = Number(p.weightKg ?? p.kg);
+      if (p.date && isCalendarDate(p.date) && Number.isFinite(w) && w > 0) {
+        byDate.set(p.date, w);
       }
-      return null;
-    })
-    .filter((v): v is { date: string; weightKg: number } => v !== null)
+    } catch {
+      // Ignore malformed row
+    }
+  }
+  return [...byDate.entries()]
+    .map(([date, weightKg]) => ({ date, weightKg }))
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -178,12 +338,12 @@ export class NutritionMiniAppService {
     const clock = localClockInTimeZone(nowMs, acc.timeZone);
     const date = requestedDate && isCalendarDate(requestedDate) ? requestedDate : clock.dateIso;
 
-    const [entries, existingAgg, recentFoodsRaw, trainingDayType, weighIns, logRows] = await Promise.all([
+    const [entries, existingAgg, recentFoodsRaw, resolvedDay, weighIns, logRows] = await Promise.all([
       this.syncRepo.listDayEntries(date),
       this.syncRepo.getDailyAggregate(date),
       this.syncRepo.listRecentFrequentFoods(12),
-      resolveDayType(this.env.DB, this.userId, date),
-      loadWeighIns(this.env.DB, this.userId),
+      resolveDayType(this.env.DB, this.userId, acc.platformId, date),
+      loadWeighIns(this.env.DB, this.userId, acc.platformId),
       this.env.DB.prepare(
         `SELECT log_date, calories_kcal, protein_g, fat_g, carbs_g, day_type, partial_log, day_closed,
                 day_status, var_rand_day, sd_corr_day, photo_kcal_share
@@ -207,6 +367,7 @@ export class NutritionMiniAppService {
           photo_kcal_share: number;
         }>(),
     ]);
+    const trainingDayType = resolvedDay.dayType;
 
     const dailyLog: DailyNutritionAggregate | null =
       existingAgg ??
@@ -239,13 +400,27 @@ export class NutritionMiniAppService {
     const checkIn = new NutritionPhaseController().computeWeeklyCheckIn(tdee, acc.profile, acc.goalMode, {
       previousTargetKcal: acc.targetKcal,
     });
+    const activeWeightKg = tdee.trendWeightKg || acc.profile.weightKg;
+    const budget = buildDynamicDayBudget({
+      baseTargetKcal: acc.targetKcal,
+      tdeeKcal: tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
+      weightKg: activeWeightKg,
+      ffmKg: acc.ffmKg,
+      bmrKcal: acc.bmrKcal,
+      sex: acc.profile.sex,
+      goalMode: acc.goalMode,
+      dayType: trainingDayType,
+      carbCyclingEnabled: acc.carbCyclingEnabled,
+    });
     const macroTargets = new MacroPeriodizer().allocateDailyMacros(
       acc.targetKcal,
-      tdee.trendWeightKg || acc.profile.weightKg,
+      activeWeightKg,
       acc.ffmKg,
       acc.profile.sex,
       acc.goalMode,
       trainingDayType,
+      tdee.adaptiveTdeeKcal || acc.priorTdeeKcal,
+      acc.carbCyclingEnabled,
     );
 
     const last7Days: Array<{ date: string; kcal: number; proteinG: number; dayStatus: string }> = [];
@@ -266,8 +441,26 @@ export class NutritionMiniAppService {
       today: clock.dateIso,
       timeZone: acc.timeZone,
       trainingDayType,
+      dayTypeOverridden: resolvedDay.overridden,
       targetKcal: acc.targetKcal,
-      macroTargets,
+      macroTargets: {
+        ...macroTargets,
+        fiberG: budget.targetMacros.fiberG,
+      },
+      budget,
+      account: {
+        id: acc.id,
+        displayName: acc.displayName,
+        email: acc.isShadowAccount ? null : acc.email,
+        isShadowAccount: acc.isShadowAccount,
+        telegramUsername: acc.telegramUsername,
+      },
+      profileSync: {
+        weightFromMainTyaga: acc.latestWeighInKg !== null,
+        latestWeighInKg: acc.latestWeighInKg,
+        latestWeighInDate: acc.latestWeighInDate,
+        recentWorkoutsPerWeek: acc.recentWorkoutsPerWeek,
+      },
       dailyLog,
       entries,
       recentFoods: recentFoodsRaw.map((f) => ({
@@ -278,6 +471,7 @@ export class NutritionMiniAppService {
       profile: {
         ...acc.profile,
         goalMode: acc.goalMode,
+        carbCyclingEnabled: acc.carbCyclingEnabled,
         currentTargetKcal: acc.targetKcal,
         creatineStartDate: acc.creatineStartDate,
         creatineStopDate: acc.creatineStopDate,
@@ -309,7 +503,7 @@ export class NutritionMiniAppService {
     const nowMs = Date.now();
     const clock = localClockInTimeZone(nowMs, acc.timeZone);
     const logDate = input.date && isCalendarDate(input.date) ? input.date : clock.dateIso;
-    const trainingDayType = await resolveDayType(this.env.DB, this.userId, logDate);
+    const { dayType: trainingDayType } = await resolveDayType(this.env.DB, this.userId, acc.platformId, logDate);
     const preferredSlot = input.mealSlot && VALID_SLOTS.has(input.mealSlot) ? input.mealSlot : undefined;
 
     const segments = splitFoodSegments(rawText, logDate, clock.hour);
@@ -465,7 +659,7 @@ export class NutritionMiniAppService {
     const nowMs = Date.now();
     const clock = localClockInTimeZone(nowMs, acc.timeZone);
     const logDate = input.date && isCalendarDate(input.date) ? input.date : clock.dateIso;
-    const trainingDayType = await resolveDayType(this.env.DB, this.userId, logDate);
+    const { dayType: trainingDayType } = await resolveDayType(this.env.DB, this.userId, acc.platformId, logDate);
     const mealSlot: MealSlot = input.mealSlot && VALID_SLOTS.has(input.mealSlot) ? input.mealSlot : "snack";
 
     const userHash = await anonymizeUserHash(this.userId);
@@ -651,7 +845,8 @@ export class NutritionMiniAppService {
   async setDayStatus(date: string, status: DayCompletionStatus) {
     if (!isCalendarDate(date)) throw new InputError("Некорректная дата.");
     if (!VALID_DAY_STATUS.has(status)) throw new InputError("Некорректный статус дня.");
-    const trainingDayType = await resolveDayType(this.env.DB, this.userId, date);
+    const acc = await loadAccount(this.env.DB, this.userId);
+    const { dayType: trainingDayType } = await resolveDayType(this.env.DB, this.userId, acc.platformId, date);
     const dailyLog = await this.syncRepo.recomputeDay(date, {
       explicitDayStatus: status,
       trainingDayType,
@@ -670,7 +865,8 @@ export class NutritionMiniAppService {
       throw new InputError(`За ${prevDate} нет записей для повтора.`);
     }
     const nowMs = Date.now();
-    const trainingDayType = await resolveDayType(this.env.DB, this.userId, date);
+    const acc = await loadAccount(this.env.DB, this.userId);
+    const { dayType: trainingDayType } = await resolveDayType(this.env.DB, this.userId, acc.platformId, date);
     const clones: FoodEntry[] = filtered.map((e, i) => ({
       ...e,
       id: crypto.randomUUID(),
@@ -715,10 +911,15 @@ export class NutritionMiniAppService {
          updated_at = excluded.updated_at,
          deleted = 0`,
     )
-      .bind(this.userId, docKey, JSON.stringify(docVal), crypto.randomUUID(), new Date(nowMs).toISOString())
+      .bind(acc.platformId, docKey, JSON.stringify(docVal), crypto.randomUUID(), new Date(nowMs).toISOString())
       .run();
 
-    const weighIns = await loadWeighIns(this.env.DB, this.userId);
+    await this.env.DB.prepare("UPDATE accounts SET body_mass_kg = ? WHERE id = ?")
+      .bind(rounded, this.userId)
+      .run()
+      .catch(() => {});
+
+    const weighIns = await loadWeighIns(this.env.DB, this.userId, acc.platformId);
     const series = new AdaptiveTdeeEstimator().computeTrendWeight(
       weighIns,
       acc.creatineStartDate,
@@ -762,12 +963,48 @@ export class NutritionMiniAppService {
       typeof patch.goalMode === "string" && VALID_GOALS.has(patch.goalMode as GoalMode)
         ? (patch.goalMode as GoalMode)
         : acc.goalMode;
-    const currentTargetKcal =
-      patch.currentTargetKcal === null
-        ? null
-        : typeof patch.currentTargetKcal === "number" && Number.isFinite(patch.currentTargetKcal)
-          ? Math.round(Math.max(1000, Math.min(7000, patch.currentTargetKcal)))
-          : acc.targetKcal;
+    const carbCyclingEnabled =
+      typeof patch.carbCyclingEnabled === "boolean"
+        ? patch.carbCyclingEnabled
+        : acc.carbCyclingEnabled;
+
+    const updatedProfile: NutritionProfile = {
+      ...acc.profile,
+      sex,
+      ageYears,
+      heightCm,
+      weightKg,
+      neatLevel,
+      weeklyTrainingSessions,
+    };
+    const nextPrior = new AdaptiveTdeeEstimator().estimatePriorTdee(updatedProfile);
+    const goalOrMetricsChanged =
+      goalMode !== acc.goalMode ||
+      sex !== acc.profile.sex ||
+      ageYears !== acc.profile.ageYears ||
+      heightCm !== acc.profile.heightCm ||
+      Math.abs(weightKg - acc.profile.weightKg) >= 0.1 ||
+      neatLevel !== acc.profile.neatLevel ||
+      weeklyTrainingSessions !== acc.profile.weeklyTrainingSessions;
+
+    const autoCalc =
+      patch.autoCalculateTarget === true ||
+      patch.currentTargetKcal === null ||
+      (goalOrMetricsChanged && patch.currentTargetKcal === undefined);
+
+    const currentTargetKcal = autoCalc
+      ? computeGoalTargetKcal(
+          updatedProfile,
+          goalMode,
+          nextPrior.priorTdeeKcal,
+          nextPrior.bmrKcal,
+          nextPrior.ffmKg,
+          nextPrior.estimatedBfPct,
+        )
+      : typeof patch.currentTargetKcal === "number" && Number.isFinite(patch.currentTargetKcal)
+        ? Math.round(Math.max(1000, Math.min(7000, patch.currentTargetKcal)))
+        : acc.targetKcal;
+
     const creatineStartDate =
       patch.creatineStartDate === null
         ? null
@@ -781,28 +1018,29 @@ export class NutritionMiniAppService {
           ? patch.creatineStopDate
           : acc.creatineStopDate;
 
-    await this.env.DB.prepare(
-      `INSERT INTO nutrition_profiles (
-        user_id, sex, age_years, height_cm, baseline_weight_kg, ffm_formula,
-        neat_level, weekly_training_sessions, training_level, long_levers,
-        goal_mode, phase_started_date, creatine_start_date, creatine_stop_date,
-        carb_cycling_enabled, current_target_kcal, last_energy_status,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'unknown', ?, ?)
-      ON CONFLICT(user_id) DO UPDATE SET
-        sex = excluded.sex,
-        age_years = excluded.age_years,
-        height_cm = excluded.height_cm,
-        baseline_weight_kg = excluded.baseline_weight_kg,
-        neat_level = excluded.neat_level,
-        weekly_training_sessions = excluded.weekly_training_sessions,
-        goal_mode = excluded.goal_mode,
-        creatine_start_date = excluded.creatine_start_date,
-        creatine_stop_date = excluded.creatine_stop_date,
-        current_target_kcal = excluded.current_target_kcal,
-        updated_at = excluded.updated_at`,
-    )
-      .bind(
+    const stmts: D1PreparedStatement[] = [
+      this.env.DB.prepare(
+        `INSERT INTO nutrition_profiles (
+          user_id, sex, age_years, height_cm, baseline_weight_kg, ffm_formula,
+          neat_level, weekly_training_sessions, training_level, long_levers,
+          goal_mode, phase_started_date, creatine_start_date, creatine_stop_date,
+          carb_cycling_enabled, current_target_kcal, last_energy_status,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          sex = excluded.sex,
+          age_years = excluded.age_years,
+          height_cm = excluded.height_cm,
+          baseline_weight_kg = excluded.baseline_weight_kg,
+          neat_level = excluded.neat_level,
+          weekly_training_sessions = excluded.weekly_training_sessions,
+          goal_mode = excluded.goal_mode,
+          carb_cycling_enabled = excluded.carb_cycling_enabled,
+          creatine_start_date = excluded.creatine_start_date,
+          creatine_stop_date = excluded.creatine_stop_date,
+          current_target_kcal = excluded.current_target_kcal,
+          updated_at = excluded.updated_at`,
+      ).bind(
         this.userId,
         sex,
         ageYears,
@@ -817,12 +1055,41 @@ export class NutritionMiniAppService {
         todayIso,
         creatineStartDate,
         creatineStopDate,
+        carbCyclingEnabled ? 1 : 0,
         currentTargetKcal,
         nowMs,
         nowMs,
-      )
-      .run();
+      ),
+    ];
 
-    return { ok: true };
+    // Keep main Tyaga account body_mass_kg synced when weight changes
+    if (typeof patch.weightKg === "number" && Number.isFinite(patch.weightKg)) {
+      stmts.push(
+        this.env.DB.prepare("UPDATE accounts SET body_mass_kg = ? WHERE id = ?").bind(weightKg, this.userId),
+      );
+      const docKey = `weight:${todayIso}`;
+      const docVal = {
+        id: crypto.randomUUID(),
+        date: todayIso,
+        weightKg,
+        createdAt: nowMs,
+        note: "",
+      };
+      stmts.push(
+        this.env.DB.prepare(
+          `INSERT INTO bodyweight_documents (owner_id, doc_key, payload, revision, mutation_id, updated_at, deleted)
+           VALUES (?, ?, ?, 1, ?, ?, 0)
+           ON CONFLICT(owner_id, doc_key) DO UPDATE SET
+             payload = excluded.payload,
+             revision = bodyweight_documents.revision + 1,
+             mutation_id = excluded.mutation_id,
+             updated_at = excluded.updated_at,
+             deleted = 0`,
+        ).bind(acc.platformId, docKey, JSON.stringify(docVal), crypto.randomUUID(), new Date(nowMs).toISOString()),
+      );
+    }
+
+    await this.env.DB.batch(stmts);
+    return { ok: true, targetKcal: currentTargetKcal, goalMode };
   }
 }

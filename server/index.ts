@@ -51,7 +51,7 @@ import { PreferencesRepository } from "./PreferencesRepository";
 import { BiomechanicsAgentService } from "./BiomechanicsAgentService";
 import { handleOpenUiCoach } from "./OpenUiCoachService";
 import { handleRestPush } from "./RestPushRoutes";
-import { BodyTooLargeError, json, readTextLimited, storageUnavailable } from "./http";
+import { BodyTooLargeError, extractSessionToken, json, readTextLimited, storageUnavailable } from "./http";
 import { type Env, resolveVerifierMode } from "./env";
 import { errorName, logEvent } from "./logger";
 export type { Env };
@@ -168,25 +168,64 @@ export async function handleApi(
       const body = object(await readBody(request, preReadBody));
       const rawToken = str(body.token, 128, 16);
       const tgAuth = new TelegramAuthService(env);
-      const accountId = await tgAuth.exchangeHandoffToken(rawToken);
-      if (!accountId) return withReqId(json({ error: "Ссылка для входа устарела или уже использована." }, 401));
-      const issued = await issueWebSession(env.DB, accountId, request, url);
-      const acc = await env.DB.prepare("SELECT id, email, display_name, time_zone, body_mass_kg, revision, created_at FROM accounts WHERE id = ?")
-        .bind(accountId)
+      const handoffAccountId = await tgAuth.exchangeHandoffToken(rawToken);
+      if (!handoffAccountId) return withReqId(json({ error: "Ссылка для входа устарела или уже использована." }, 401));
+
+      const handoffAcc = await env.DB.prepare(
+        "SELECT id, email, display_name, time_zone, body_mass_kg, revision, created_at FROM accounts WHERE id = ?",
+      )
+        .bind(handoffAccountId)
         .first<{ id: string; email: string; display_name: string; time_zone: string; body_mass_kg: number | null; revision: number; created_at: string }>();
+
+      // Guard: if browser is ALREADY logged into a REAL Tyaga account and the handoff belongs to a
+      // Telegram shadow account, NEVER overwrite the real session! Return a link_offer so the user
+      // can bind & merge Telegram into their existing account in 1 click.
+      const existingMatch = extractSessionToken(request, { url, allowBearer: false });
+      if (existingMatch?.token && handoffAcc && handoffAcc.email.endsWith("@local.invalid")) {
+        const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(existingMatch.token));
+        const tokenHash = [...new Uint8Array(hashBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        const currentAcc = await env.DB.prepare(
+          "SELECT accounts.id, accounts.email, accounts.display_name, accounts.time_zone, accounts.body_mass_kg, accounts.revision, accounts.created_at FROM sessions JOIN accounts ON accounts.id = sessions.account_id WHERE sessions.token_hash = ? AND sessions.expires_at > ?",
+        )
+          .bind(tokenHash, Date.now())
+          .first<{ id: string; email: string; display_name: string; time_zone: string; body_mass_kg: number | null; revision: number; created_at: string }>();
+        if (currentAcc && currentAcc.id !== handoffAcc.id && !currentAcc.email.endsWith("@local.invalid")) {
+          const mergePreview = await tgAuth.previewAccountMerge(handoffAcc.id, currentAcc.id);
+          return withReqId(
+            json({
+              ok: true,
+              mode: "link_offer",
+              shadowAccountId: handoffAcc.id,
+              mergePreview,
+              profile: {
+                id: currentAcc.id,
+                email: currentAcc.email,
+                displayName: currentAcc.display_name,
+                timeZone: currentAcc.time_zone,
+                bodyMassKg: currentAcc.body_mass_kg,
+                revision: currentAcc.revision,
+                createdAt: currentAcc.created_at,
+              },
+            }),
+          );
+        }
+      }
+
+      const issued = await issueWebSession(env.DB, handoffAccountId, request, url);
       const out = new Response(
         JSON.stringify({
           ok: true,
+          mode: "signed_in",
           sessionToken: issued.sessionToken,
-          profile: acc
+          profile: handoffAcc
             ? {
-                id: acc.id,
-                email: acc.email,
-                displayName: acc.display_name,
-                timeZone: acc.time_zone,
-                bodyMassKg: acc.body_mass_kg,
-                revision: acc.revision,
-                createdAt: acc.created_at,
+                id: handoffAcc.id,
+                email: handoffAcc.email,
+                displayName: handoffAcc.display_name,
+                timeZone: handoffAcc.time_zone,
+                bodyMassKg: handoffAcc.body_mass_kg,
+                revision: handoffAcc.revision,
+                createdAt: handoffAcc.created_at,
               }
             : null,
         }),
@@ -432,9 +471,53 @@ async function handleAuthorizedApi(
         });
       }
       if (url.pathname === "/api/v2/telegram/link" && request.method === "DELETE") {
-        const res = await tgAuth.safeUnlinkTelegram(activeAccount.id);
+        const force = url.searchParams.get("force") === "1";
+        const res = await tgAuth.safeUnlinkTelegram(activeAccount.id, { force });
         if (!res.ok) return json({ error: res.error }, res.status);
         return json({ ok: true });
+      }
+      if (url.pathname === "/api/v2/telegram/link-by-credentials" && request.method === "POST") {
+        const v = object(await readJson());
+        const res = await tgAuth.linkMiniAppByCredentials(
+          activeAccount.id,
+          str(v.email, 254, 3),
+          str(v.password, 128, 10),
+          executionCtx,
+        );
+        if (!res.ok) return json({ error: res.error }, res.status);
+        const issued = await issueWebSession(env.DB, res.accountId, request, url);
+        const out = new Response(
+          JSON.stringify({
+            ok: true,
+            accountId: res.accountId,
+            displayName: res.displayName,
+            email: res.email,
+            mergedEntries: res.mergedEntries,
+            sessionToken: issued.sessionToken,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
+        );
+        for (const c of issued.cookies) out.headers.append("Set-Cookie", c);
+        return out;
+      }
+      if (url.pathname === "/api/v2/telegram/link-by-code" && request.method === "POST") {
+        const v = object(await readJson());
+        const res = await tgAuth.linkMiniAppByShortCode(activeAccount.id, str(v.code, 16, 4), executionCtx);
+        if (!res.ok) return json({ error: res.error }, res.status);
+        const issued = await issueWebSession(env.DB, res.accountId, request, url);
+        const out = new Response(
+          JSON.stringify({
+            ok: true,
+            accountId: res.accountId,
+            displayName: res.displayName,
+            email: res.email,
+            mergedEntries: res.mergedEntries,
+            sessionToken: issued.sessionToken,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } },
+        );
+        for (const c of issued.cookies) out.headers.append("Set-Cookie", c);
+        return out;
       }
       if (url.pathname === "/api/v2/telegram/notifications" && request.method === "PUT") {
         const v = object(await readJson());
@@ -578,8 +661,8 @@ async function handleAuthorizedApi(
           env.DB.prepare("SELECT * FROM nutrition_profiles WHERE user_id = ?").bind(activeAccount.id),
           env.DB.prepare("SELECT * FROM daily_nutrition_logs WHERE user_id = ? AND log_date >= ? ORDER BY log_date ASC").bind(activeAccount.id, startIso),
           env.DB.prepare("SELECT * FROM nutrition_food_entries WHERE user_id = ? AND log_date >= ? AND deleted_at_ms IS NULL").bind(activeAccount.id, addCalendarDays(todayIso, -14)),
-          env.DB.prepare("SELECT payload FROM bodyweight_documents WHERE owner_id = ? AND doc_key LIKE 'weight:%' AND deleted = 0").bind(activeAccount.id),
-          env.DB.prepare("SELECT payload FROM workouts WHERE owner_id = ? AND date >= ?").bind(activeAccount.id, startIso),
+          env.DB.prepare("SELECT payload FROM bodyweight_documents WHERE owner_id IN (?, ?) AND doc_key LIKE 'weight:%' AND deleted = 0").bind(userId, activeAccount.id),
+          env.DB.prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date >= ?").bind(userId, activeAccount.id, startIso),
         ]);
         const np = (npRow.results[0] ?? {}) as Record<string, unknown>;
         const uiPrefs = np.ui_prefs_json ? (JSON.parse(String(np.ui_prefs_json)) as Record<string, unknown>) : {};
@@ -696,13 +779,16 @@ async function handleAuthorizedApi(
         const dayType = str(body.dayType, 16, 1);
         const reason = typeof body.reason === "string" ? body.reason.slice(0, 120) : "user_confirmed";
         const now = Date.now();
-        await env.DB.prepare(
-          `INSERT INTO daily_daytype_overrides (user_id, log_date, day_type, reason, confirmed_at_ms)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_id, log_date) DO UPDATE SET day_type = excluded.day_type, reason = excluded.reason, confirmed_at_ms = excluded.confirmed_at_ms`,
-        )
-          .bind(activeAccount.id, logDate, dayType, reason, now)
-          .run();
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO daily_daytype_overrides (user_id, log_date, day_type, reason, confirmed_at_ms)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, log_date) DO UPDATE SET day_type = excluded.day_type, reason = excluded.reason, confirmed_at_ms = excluded.confirmed_at_ms`,
+          ).bind(activeAccount.id, logDate, dayType, reason, now),
+          env.DB.prepare(
+            "UPDATE daily_nutrition_logs SET day_type = ?, updated_at_ms = ? WHERE user_id = ? AND log_date = ?",
+          ).bind(dayType, now, activeAccount.id, logDate),
+        ]);
         notifyUserSync(env, executionCtx, activeAccount.id, now, "nutrition");
         return json({ ok: true, logDate, dayType });
       }
@@ -803,7 +889,7 @@ async function handleAuthorizedApi(
       if (url.pathname.startsWith("/api/v2/nutrition/entries/") && request.method === "PATCH") {
         const entryId = str(decodeURIComponent(url.pathname.slice("/api/v2/nutrition/entries/".length)), 100, 1);
         const body = object(await readJson());
-        if (body.action === "toggle_state") {
+        if (body.action === "toggle_state" || body.toggleState === true) {
           return json(await syncV2.toggleEntryRawCooked(entryId));
         }
         const grams = num(body.grams, 1, 3000);
@@ -1258,8 +1344,11 @@ async function issueWebSession(
 
   const cookies =
     url.protocol === "https:"
-      ? [`__Host-tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=${maxAge}`]
-      : [`tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`];
+      ? [
+          `__Host-tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${maxAge}`,
+          `__Host-tyaga_embedded=${sessionToken}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`,
+        ]
+      : [`tyaga_session=${sessionToken}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`];
   return { sessionToken, cookies };
 }
 

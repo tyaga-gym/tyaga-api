@@ -304,10 +304,16 @@ export class AccountService {
     }
     if (!path.startsWith("/api/auth/")) return null;
     if (path === "/api/auth/logout" && request.method === "POST") {
-      // Идемпотентный выход: повторный запрос после истёкшей/удалённой сессии возвращает 200 и чистит cookie.
-      const token = this.token(request);
-      if (token) {
-        await this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await hash(token)).run();
+      // Идемпотентный выход: удаляем и основную, и embedded-сессию, и чистим все session cookies.
+      const tokens = new Set<string>();
+      const primary = this.token(request);
+      if (primary) tokens.add(primary);
+      const cookieHeader = request.headers.get("Cookie") ?? "";
+      for (const m of cookieHeader.matchAll(/(?:^|;\s*)(?:__Host-tyaga_session|__Host-tyaga_embedded|tyaga_session)=([a-f0-9]{64})/g)) {
+        if (m[1]) tokens.add(m[1]);
+      }
+      for (const tok of tokens) {
+        await this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await hash(tok)).run();
       }
       return this.reply({ loggedOut: true }, request, "");
     }

@@ -156,17 +156,38 @@ interface AccountContext {
 }
 
 async function loadAccountContext(db: D1Database, userId: string): Promise<AccountContext> {
-  const acc = await db
-    .prepare("SELECT time_zone, body_mass_kg FROM accounts WHERE id = ?")
-    .bind(userId)
-    .first<{ time_zone: string; body_mass_kg: number | null }>();
-  const np = await db
-    .prepare("SELECT * FROM nutrition_profiles WHERE user_id = ?")
-    .bind(userId)
-    .first<Record<string, unknown>>();
+  const [acc, np] = await Promise.all([
+    db
+      .prepare("SELECT platform_id, time_zone, body_mass_kg FROM accounts WHERE id = ?")
+      .bind(userId)
+      .first<{ platform_id: string; time_zone: string; body_mass_kg: number | null }>(),
+    db
+      .prepare("SELECT * FROM nutrition_profiles WHERE user_id = ?")
+      .bind(userId)
+      .first<Record<string, unknown>>(),
+  ]);
+  const platformId = acc?.platform_id || userId;
+  const latestWeightRow = await db
+    .prepare(
+      "SELECT payload FROM bodyweight_documents WHERE owner_id IN (?, ?) AND doc_key LIKE 'weight:%' AND deleted = 0 ORDER BY doc_key DESC LIMIT 1",
+    )
+    .bind(platformId, userId)
+    .first<{ payload: string }>()
+    .catch(() => null);
+
+  let latestWeighInKg: number | null = null;
+  if (latestWeightRow?.payload) {
+    try {
+      const parsed = JSON.parse(latestWeightRow.payload) as { weightKg?: number; kg?: number };
+      const w = Number(parsed.weightKg ?? parsed.kg);
+      if (Number.isFinite(w) && w >= 30 && w <= 300) latestWeighInKg = w;
+    } catch {
+      // ignore malformed row
+    }
+  }
 
   const timeZone = acc?.time_zone || "Europe/Moscow";
-  const weightKg = Number(np?.baseline_weight_kg ?? acc?.body_mass_kg ?? 80);
+  const weightKg = Number(latestWeighInKg ?? acc?.body_mass_kg ?? np?.baseline_weight_kg ?? 80);
   const profile: NutritionProfile = {
     sex: (np?.sex as NutritionProfile["sex"]) ?? "male",
     ageYears: Number(np?.age_years ?? 28),
@@ -194,10 +215,26 @@ async function loadAccountContext(db: D1Database, userId: string): Promise<Accou
   };
 }
 
+const VALID_DUP_DAY_TYPES = new Set<DupDayType>(["legs", "pull", "push", "rest", "deload"]);
+
 async function resolveDayType(db: D1Database, userId: string, dateIso: string): Promise<DupDayType> {
-  const rows = await db
-    .prepare("SELECT payload FROM workouts WHERE owner_id = ? AND date = ?")
+  const override = await db
+    .prepare("SELECT day_type FROM daily_daytype_overrides WHERE user_id = ? AND log_date = ?")
     .bind(userId, dateIso)
+    .first<{ day_type: string }>()
+    .catch(() => null);
+  if (override?.day_type && VALID_DUP_DAY_TYPES.has(override.day_type as DupDayType)) {
+    return override.day_type as DupDayType;
+  }
+  const acc = await db
+    .prepare("SELECT platform_id FROM accounts WHERE id = ?")
+    .bind(userId)
+    .first<{ platform_id: string }>()
+    .catch(() => null);
+  const platformId = acc?.platform_id || userId;
+  const rows = await db
+    .prepare("SELECT payload FROM workouts WHERE owner_id IN (?, ?) AND date = ?")
+    .bind(platformId, userId, dateIso)
     .all<{ payload: string }>()
     .catch(() => ({ results: [] as Array<{ payload: string }> }));
   const workouts = rows.results.map((r) => JSON.parse(r.payload) as Workout);

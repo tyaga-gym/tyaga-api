@@ -437,20 +437,20 @@ export class TelegramAuthService {
     const existingTgLink = await this.links.getActiveLinkByTelegramId(telegramUserId);
 
     if (existingTgLink && existingTgLink.user_id !== mainUserId) {
-      if (existingTgLink.is_shadow_origin !== 1) {
-        return { ok: false, reason: "telegram_already_linked_to_other_account" };
+      if (existingTgLink.is_shadow_origin === 1) {
+        const shadowHasData = await this.userHasNutritionData(existingTgLink.user_id);
+        const mainHasData = await this.userHasNutritionData(mainUserId);
+        if (shadowHasData && mainHasData) {
+          await this.env.DB.prepare("UPDATE auth_link_tokens SET status = 'confirmed', confirmed_user_id = ? WHERE id = ?")
+            .bind(existingTgLink.user_id, row.id)
+            .run();
+          return { ok: true, action: "needs_merge", sourceUserId: existingTgLink.user_id, targetUserId: mainUserId };
+        }
+        if (shadowHasData && !mainHasData) {
+          await this.links.mergeShadowAccount(existingTgLink.user_id, mainUserId, now);
+        }
       }
-      const shadowHasData = await this.userHasNutritionData(existingTgLink.user_id);
-      const mainHasData = await this.userHasNutritionData(mainUserId);
-      if (shadowHasData && mainHasData) {
-        await this.env.DB.prepare("UPDATE auth_link_tokens SET status = 'confirmed', confirmed_user_id = ? WHERE id = ?")
-          .bind(existingTgLink.user_id, row.id)
-          .run();
-        return { ok: true, action: "needs_merge", sourceUserId: existingTgLink.user_id, targetUserId: mainUserId };
-      }
-      if (shadowHasData && !mainHasData) {
-        await this.links.mergeShadowAccount(existingTgLink.user_id, mainUserId, now);
-      }
+      // Explicitly confirmed re-linking from another account: previous link is revoked in the batch below.
     }
 
     await this.env.DB.batch([
@@ -486,26 +486,36 @@ export class TelegramAuthService {
 
   /** Path C: Preview merge counts, overlapping dates & deterministic snapshot hash. */
   async previewAccountMerge(sourceUserId: string, targetUserId: string): Promise<MergePreview> {
-    const [wCount, targetEntries, targetRecipes, targetWeights, targetAcc, srcEntries, srcRecipes, srcWeights, srcDates, tgtDates] =
-      await this.env.DB.batch([
-        this.env.DB.prepare("SELECT COUNT(*) AS c FROM workouts WHERE owner_id = ?").bind(targetUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c, MAX(updated_at_ms) AS m FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c FROM user_recipes WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c FROM bodyweight_documents WHERE owner_id = ? AND deleted = 0").bind(targetUserId),
-        this.env.DB.prepare("SELECT email FROM accounts WHERE id = ?").bind(targetUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c, MAX(updated_at_ms) AS m FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c FROM user_recipes WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId),
-        this.env.DB.prepare("SELECT COUNT(*) AS c FROM bodyweight_documents WHERE owner_id = ? AND deleted = 0").bind(sourceUserId),
-        this.env.DB.prepare("SELECT DISTINCT log_date FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId),
-        this.env.DB.prepare("SELECT DISTINCT log_date FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId),
+    const [targetAcc, srcAcc] = await Promise.all([
+      this.env.DB.prepare("SELECT email, platform_id FROM accounts WHERE id = ?")
+        .bind(targetUserId)
+        .first<{ email: string; platform_id: string }>(),
+      this.env.DB.prepare("SELECT platform_id FROM accounts WHERE id = ?")
+        .bind(sourceUserId)
+        .first<{ platform_id: string }>(),
+    ]);
+    const targetPlatform = targetAcc?.platform_id || targetUserId;
+    const srcPlatform = srcAcc?.platform_id || sourceUserId;
+
+    const [wCount, targetEntries, targetRecipes, targetWeights, srcEntries, srcRecipes, srcWeights, srcDates, tgtDates] =
+      await Promise.all([
+        this.env.DB.prepare("SELECT COUNT(*) AS c FROM workouts WHERE owner_id IN (?, ?)").bind(targetPlatform, targetUserId).first<{ c: number }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c, MAX(updated_at_ms) AS m FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId).first<{ c: number; m: number | null }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c FROM user_recipes WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId).first<{ c: number }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c FROM bodyweight_documents WHERE owner_id IN (?, ?) AND deleted = 0").bind(targetPlatform, targetUserId).first<{ c: number }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c, MAX(updated_at_ms) AS m FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId).first<{ c: number; m: number | null }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c FROM user_recipes WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId).first<{ c: number }>(),
+        this.env.DB.prepare("SELECT COUNT(*) AS c FROM bodyweight_documents WHERE owner_id IN (?, ?) AND deleted = 0").bind(srcPlatform, sourceUserId).first<{ c: number }>(),
+        this.env.DB.prepare("SELECT DISTINCT log_date FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(sourceUserId).all<{ log_date: string }>(),
+        this.env.DB.prepare("SELECT DISTINCT log_date FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL").bind(targetUserId).all<{ log_date: string }>(),
       ]);
 
-    const srcSet = new Set((srcDates.results as Array<{ log_date: string }>).map((r) => r.log_date));
-    const tgtSet = new Set((tgtDates.results as Array<{ log_date: string }>).map((r) => r.log_date));
+    const srcSet = new Set(srcDates.results.map((r) => r.log_date));
+    const tgtSet = new Set(tgtDates.results.map((r) => r.log_date));
     const overlappingDates = [...srcSet].filter((d) => tgtSet.has(d)).sort();
 
-    const te = targetEntries.results[0] as { c: number; m: number | null };
-    const se = srcEntries.results[0] as { c: number; m: number | null };
+    const te = targetEntries ?? { c: 0, m: null };
+    const se = srcEntries ?? { c: 0, m: null };
     const snapshotRaw = `${sourceUserId}:${targetUserId}:${te.c}:${te.m ?? 0}:${se.c}:${se.m ?? 0}:${overlappingDates.length}`;
     const snapshotHash = await sha256Hex(snapshotRaw);
 
@@ -515,18 +525,18 @@ export class TelegramAuthService {
       snapshotHash,
       mergePlanToken: snapshotHash.slice(0, 24),
       web: {
-        workoutsCount: Number((wCount.results[0] as { c: number })?.c ?? 0),
+        workoutsCount: Number(wCount?.c ?? 0),
         foodDaysCount: tgtSet.size,
         foodEntriesCount: Number(te.c ?? 0),
-        weighInsCount: Number((targetWeights.results[0] as { c: number })?.c ?? 0),
-        recipesCount: Number((targetRecipes.results[0] as { c: number })?.c ?? 0),
-        emailMasked: maskEmail(String((targetAcc.results[0] as { email?: string })?.email ?? "")),
+        weighInsCount: Number(targetWeights?.c ?? 0),
+        recipesCount: Number(targetRecipes?.c ?? 0),
+        emailMasked: maskEmail(String(targetAcc?.email ?? "")),
       },
       telegram: {
         foodDaysCount: srcSet.size,
         foodEntriesCount: Number(se.c ?? 0),
-        weighInsCount: Number((srcWeights.results[0] as { c: number })?.c ?? 0),
-        recipesCount: Number((srcRecipes.results[0] as { c: number })?.c ?? 0),
+        weighInsCount: Number(srcWeights?.c ?? 0),
+        recipesCount: Number(srcRecipes?.c ?? 0),
       },
       overlappingDates,
       hasConflict: overlappingDates.length > 0,
@@ -692,12 +702,15 @@ export class TelegramAuthService {
     return { ok: true, recoveryCode };
   }
 
-  /** Path D: Safe unlink refuses to orphan a shadow-only account without backup email. */
-  async safeUnlinkTelegram(userId: string): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  /** Path D: Safe unlink refuses to orphan a shadow-only account without backup email (unless force=true from Mini App). */
+  async safeUnlinkTelegram(
+    userId: string,
+    options: { force?: boolean } = {},
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
     const acc = await this.env.DB.prepare("SELECT email FROM accounts WHERE id = ?")
       .bind(userId)
       .first<{ email: string }>();
-    if (!acc || acc.email.endsWith("@local.invalid")) {
+    if (!options.force && (!acc || acc.email.endsWith("@local.invalid"))) {
       return {
         ok: false,
         status: 400,
@@ -715,7 +728,251 @@ export class TelegramAuthService {
         .bind(userId),
     ]);
     await revokeUserSyncSockets(this.env, userId);
-    await this.logAudit("telegram_unlinked", userId, link.telegram_user_id, {});
+    await this.logAudit("telegram_unlinked", userId, link.telegram_user_id, { force: Boolean(options.force) });
     return { ok: true };
+  }
+
+  /**
+   * Direct in-Mini-App linking to an existing main Tyaga account by email + password.
+   * Verifies PBKDF2 password, merges any shadow food/weight/recipe entries seamlessly,
+   * and rebinds the active telegram_links row to the real main Tyaga account.
+   */
+  async linkMiniAppByCredentials(
+    currentUserId: string,
+    rawEmail: string,
+    rawPassword: string,
+    executionCtx?: Pick<ExecutionContext, "waitUntil">,
+  ): Promise<
+    | { ok: true; accountId: string; displayName: string; email: string; mergedEntries: number }
+    | { ok: false; status: number; error: string }
+  > {
+    const email = rawEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return { ok: false, status: 400, error: "Проверь адрес почты." };
+    }
+    if (typeof rawPassword !== "string" || rawPassword.length < 10 || rawPassword.length > 128) {
+      return { ok: false, status: 400, error: "Пароль: от 10 до 128 символов." };
+    }
+
+    const rl = await checkUserRateLimit(this.env, "tg-cred-link", `u:${currentUserId}`, 10, 900_000);
+    if (!rl.allowed) {
+      return { ok: false, status: 429, error: "Слишком много попыток. Попробуй через 15 минут." };
+    }
+
+    const target = await this.env.DB.prepare(
+      "SELECT id, platform_id, email, display_name, password_hash, salt FROM accounts WHERE email = ?",
+    )
+      .bind(email)
+      .first<{
+        id: string;
+        platform_id: string;
+        email: string;
+        display_name: string;
+        password_hash: string;
+        salt: string;
+      }>();
+
+    const stored = target?.password_hash ?? "";
+    let iterations = 100_000;
+    let digest = stored;
+    if (stored.startsWith("pbkdf2$")) {
+      const parts = stored.split("$");
+      const parsedIter = Number(parts[1]);
+      if (parts.length === 3 && Number.isInteger(parsedIter) && parsedIter >= 100_000 && parts[2]) {
+        iterations = parsedIter;
+        digest = parts[2];
+      }
+    }
+    const key = await crypto.subtle.importKey("raw", enc.encode(rawPassword), "PBKDF2", false, ["deriveBits"]);
+    const actual = hex(
+      await crypto.subtle.deriveBits(
+        { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(target?.salt ?? "placeholder-salt"), iterations },
+        key,
+        256,
+      ),
+    );
+    let diff = actual.length ^ digest.length;
+    for (let i = 0; i < Math.max(actual.length, digest.length); i++) {
+      diff |= (actual.charCodeAt(i) || 0) ^ (digest.charCodeAt(i) || 0);
+    }
+    if (!target || diff !== 0) {
+      return { ok: false, status: 401, error: "Почта или пароль не подошли." };
+    }
+
+    if (target.id === currentUserId) {
+      return { ok: true, accountId: target.id, displayName: target.display_name, email: target.email, mergedEntries: 0 };
+    }
+
+    const currentLink = await this.links.getActiveLinkByUser(currentUserId);
+    if (!currentLink) {
+      return { ok: false, status: 400, error: "Не найдена активная сессия Telegram. Открой трекер из бота @TyagaFitBot." };
+    }
+
+    const currentAcc = await this.env.DB.prepare("SELECT email FROM accounts WHERE id = ?")
+      .bind(currentUserId)
+      .first<{ email: string }>();
+    const isShadow = Boolean(currentAcc?.email?.endsWith("@local.invalid"));
+    const now = Date.now();
+    let mergedEntries = 0;
+
+    if (isShadow) {
+      const countRow = await this.env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL",
+      )
+        .bind(currentUserId)
+        .first<{ c: number }>();
+      mergedEntries = Number(countRow?.c ?? 0);
+      await this.links.mergeShadowAccount(currentUserId, target.id, now);
+      // Copy shadow weigh-ins into target platform_id as well
+      await this.env.DB.prepare(
+        `INSERT OR IGNORE INTO bodyweight_documents (owner_id, doc_key, payload, revision, mutation_id, updated_at, deleted)
+         SELECT ?, doc_key, payload, revision, mutation_id, updated_at, deleted
+         FROM bodyweight_documents WHERE owner_id IN (?, ?)`,
+      )
+        .bind(target.platform_id, currentUserId, `tg:${currentLink.telegram_user_id}`)
+        .run()
+        .catch(() => {});
+      await this.env.DB.prepare("UPDATE accounts SET merged_into_user_id = ? WHERE id = ?")
+        .bind(target.id, currentUserId)
+        .run()
+        .catch(() => {});
+    }
+
+    await this.env.DB.batch([
+      this.env.DB.prepare(
+        "UPDATE telegram_links SET revoked_at_ms = ? WHERE (user_id = ? OR telegram_user_id = ?) AND revoked_at_ms IS NULL",
+      ).bind(now, target.id, currentLink.telegram_user_id),
+      this.env.DB.prepare(
+        `INSERT INTO telegram_links (
+          id, user_id, telegram_user_id, telegram_chat_id, telegram_username,
+          is_shadow_origin, notifications_opt_in, reminder_local_hhmm, is_bot_blocked,
+          linked_at_ms, revoked_at_ms
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, NULL)`,
+      ).bind(
+        crypto.randomUUID(),
+        target.id,
+        currentLink.telegram_user_id,
+        currentLink.telegram_chat_id,
+        currentLink.telegram_username,
+        currentLink.notifications_opt_in,
+        currentLink.reminder_local_hhmm ?? "20:30",
+        now,
+      ),
+    ]);
+
+    await this.logAudit("telegram_linked_by_credentials", target.id, currentLink.telegram_user_id, {
+      fromShadow: isShadow,
+      mergedEntries,
+    });
+    notifyUserSync(this.env, executionCtx, target.id, now, "merge");
+    return {
+      ok: true,
+      accountId: target.id,
+      displayName: target.display_name,
+      email: target.email,
+      mergedEntries,
+    };
+  }
+
+  /**
+   * Direct in-Mini-App linking via the 6-digit code generated on the Tyaga website.
+   */
+  async linkMiniAppByShortCode(
+    currentUserId: string,
+    rawCode: string,
+    executionCtx?: Pick<ExecutionContext, "waitUntil">,
+  ): Promise<
+    | { ok: true; accountId: string; displayName: string; email: string; mergedEntries: number }
+    | { ok: false; status: number; error: string }
+  > {
+    const code = rawCode.replace(/\D/g, "");
+    if (code.length !== 6) {
+      return { ok: false, status: 400, error: "Введи 6-значный код с сайта «Тяги»." };
+    }
+
+    const rl = await checkUserRateLimit(this.env, "tg-code-miniapp", `u:${currentUserId}`, 8, 900_000);
+    if (!rl.allowed) {
+      return { ok: false, status: 429, error: "Слишком много попыток. Попробуй через 15 минут." };
+    }
+
+    const digest = await hmacSha256Hex(this.pepper, code);
+    const now = Date.now();
+    const row = await this.env.DB.prepare(
+      "SELECT * FROM auth_link_tokens WHERE short_code_hash = ? AND purpose = 'link_web_to_tg' AND status IN ('pending', 'awaiting_confirm') AND expires_at_ms > ?",
+    )
+      .bind(digest, now)
+      .first<AuthLinkTokenRow>();
+    if (!row?.user_id) {
+      return { ok: false, status: 400, error: "Код не найден или истёк. Создай новый код на сайте «Тяги»." };
+    }
+
+    const target = await this.env.DB.prepare(
+      "SELECT id, platform_id, email, display_name FROM accounts WHERE id = ?",
+    )
+      .bind(row.user_id)
+      .first<{ id: string; platform_id: string; email: string; display_name: string }>();
+    if (!target) return { ok: false, status: 404, error: "Аккаунт не найден." };
+
+    const currentLink = await this.links.getActiveLinkByUser(currentUserId);
+    if (!currentLink) {
+      return { ok: false, status: 400, error: "Открой трекер из бота @TyagaFitBot, чтобы привязать Telegram." };
+    }
+
+    const currentAcc = await this.env.DB.prepare("SELECT email FROM accounts WHERE id = ?")
+      .bind(currentUserId)
+      .first<{ email: string }>();
+    const isShadow = Boolean(currentAcc?.email?.endsWith("@local.invalid")) && target.id !== currentUserId;
+    let mergedEntries = 0;
+
+    if (isShadow) {
+      const countRow = await this.env.DB.prepare(
+        "SELECT COUNT(*) AS c FROM nutrition_food_entries WHERE user_id = ? AND deleted_at_ms IS NULL",
+      )
+        .bind(currentUserId)
+        .first<{ c: number }>();
+      mergedEntries = Number(countRow?.c ?? 0);
+      await this.links.mergeShadowAccount(currentUserId, target.id, now);
+      await this.env.DB.prepare("UPDATE accounts SET merged_into_user_id = ? WHERE id = ?")
+        .bind(target.id, currentUserId)
+        .run()
+        .catch(() => {});
+    }
+
+    await this.env.DB.batch([
+      this.env.DB.prepare(
+        "UPDATE telegram_links SET revoked_at_ms = ? WHERE (user_id = ? OR telegram_user_id = ?) AND revoked_at_ms IS NULL",
+      ).bind(now, target.id, currentLink.telegram_user_id),
+      this.env.DB.prepare(
+        `INSERT INTO telegram_links (
+          id, user_id, telegram_user_id, telegram_chat_id, telegram_username,
+          is_shadow_origin, notifications_opt_in, reminder_local_hhmm, is_bot_blocked,
+          linked_at_ms, revoked_at_ms
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, NULL)`,
+      ).bind(
+        crypto.randomUUID(),
+        target.id,
+        currentLink.telegram_user_id,
+        currentLink.telegram_chat_id,
+        currentLink.telegram_username,
+        currentLink.notifications_opt_in,
+        currentLink.reminder_local_hhmm ?? "20:30",
+        now,
+      ),
+      this.env.DB.prepare("UPDATE auth_link_tokens SET status = 'consumed', consumed_at_ms = ? WHERE id = ?")
+        .bind(now, row.id),
+    ]);
+
+    await this.logAudit("telegram_linked_by_code", target.id, currentLink.telegram_user_id, {
+      fromShadow: isShadow,
+      mergedEntries,
+    });
+    notifyUserSync(this.env, executionCtx, target.id, now, "merge");
+    return {
+      ok: true,
+      accountId: target.id,
+      displayName: target.display_name,
+      email: target.email,
+      mergedEntries,
+    };
   }
 }
