@@ -7,6 +7,7 @@ export interface Env {
   ASSETS: Fetcher;
   AI?: Ai;
   REST_TIMER_DO?: DurableObjectNamespace;
+  USER_SYNC_DO?: DurableObjectNamespace;
   VAPID_SUBJECT?: string;
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
@@ -31,6 +32,9 @@ export interface Env {
   TG_BOT_USERNAME?: string;
   TG_WEBHOOK_SECRET?: string;
   TG_MINI_APP_URL?: string;
+  TG_OIDC_CLIENT_ID?: string;
+  TG_OIDC_CLIENT_SECRET?: string;
+  AUTH_PEPPER?: string;
   VERIFIER_MODE?: VerifierMode;
   VERIFIER_URL?: string;
   APP_ENV?: string;

@@ -472,7 +472,7 @@ test("Mini App auth issues 64-hex session token & /tg-miniapp relaxes iframe/cam
     assert.equal(stdRes.headers.get("X-Frame-Options"), "DENY");
     assert.ok(stdRes.headers.get("Content-Security-Policy")?.includes("script-src 'self';"));
     assert.ok(stdRes.headers.get("Content-Security-Policy")?.includes("frame-ancestors 'none'"));
-    assert.ok(stdRes.headers.get("Permissions-Policy")?.includes("camera=()"));
+    assert.ok(stdRes.headers.get("Permissions-Policy")?.includes("camera=(self)"));
   } finally {
     raw.close();
   }

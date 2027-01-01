@@ -3,9 +3,11 @@
 // carry the session cookie, the Android app sends the same token as Bearer.
 import worker, { handleApi, type Env } from "./index";
 export { RestTimerCoordinator } from "./RestTimerCoordinator";
+export { UserSyncCoordinator } from "./UserSyncCoordinator";
 import { BodyTooLargeError, extractSessionToken, json, readTextLimited, storageUnavailable, withD1Retry } from "./http";
 
 const MAX_BODY_BYTES = 500_000;
+const MAX_PHOTO_BODY_BYTES = 750_000;
 const MAX_AUTH_BODY_BYTES = 12_000;
 const AUTH_POSTS = ["/api/auth/register", "/api/auth/login", "/api/auth/recover"];
 // No credentials ever cross origins: the app authenticates with a Bearer token,
@@ -82,10 +84,11 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     }
   }
   const authPost = request.method === "POST" && AUTH_POSTS.includes(url.pathname);
+  const isPhotoRoute = url.pathname.startsWith("/api/v2/nutrition/photo/") || url.pathname === "/api/v2/telegram/miniapp/photo";
   let body: string | undefined;
   if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
     try {
-      body = await readTextLimited(request, authPost ? MAX_AUTH_BODY_BYTES : MAX_BODY_BYTES);
+      body = await readTextLimited(request, authPost ? MAX_AUTH_BODY_BYTES : isPhotoRoute ? MAX_PHOTO_BODY_BYTES : MAX_BODY_BYTES);
     } catch (error) {
       if (error instanceof BodyTooLargeError) return json({ error: error.message }, 413);
       throw error;
@@ -131,6 +134,10 @@ export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/webhooks/telegram") return worker.fetch(request, env, ctx);
+    // Live Sync WebSocket upgrade (authenticated directly by cookie/token)
+    if (url.pathname === "/api/v2/sync/ws" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      return api(request, env, url, ctx).catch(storageUnavailable);
+    }
     if (!url.pathname.startsWith("/api/")) return worker.fetch(request, env, ctx);
     if (request.method === "OPTIONS") return withCors(new Response(null, { status: 204 }));
     const origin = request.headers.get("Origin");

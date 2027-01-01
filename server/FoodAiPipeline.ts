@@ -7,6 +7,11 @@
 
 import type { Env } from "./env";
 import type { FoodCategory, WeightState } from "@tyaga-app/core/domain/NutritionVerifier";
+import type {
+  KitchenScaleOcr,
+  PhotoSceneType,
+  PhotoTriageSignals,
+} from "@tyaga-app/core/domain/PhotoAnalysisEngine";
 
 export const DAILY_AI_LIMITS = {
   llmRequests: 15,
@@ -1326,5 +1331,258 @@ export class FoodAiPipeline {
     }
 
     return null;
+  }
+
+  /**
+   * Stage 1 ultra-fast zero-output-token triage gate.
+   * Priority: gemini-decision-2 (Google Decisions API) -> Liquid AI Decisions d1.3 -> permissive fallback.
+   */
+  async triagePhotoQuality(
+    imageBuffer: ArrayBuffer,
+    mimeType = "image/jpeg",
+  ): Promise<PhotoTriageSignals> {
+    const cleanDefault: PhotoTriageSignals = {
+      isFoodOrPackage: 0.9,
+      sceneType: "single_dish",
+      sceneConfidence: 0.75,
+      blurWeightedScore: 0.3,
+      blurExtremeProb: 0.02,
+      tooDarkProb: 0.05,
+      overexposedProb: 0.04,
+      coveredOrClosedProb: 0.05,
+      tooFarProb: 0.05,
+      croppedProb: 0.05,
+      labelReadableProb: 0.85,
+      packagedFrontOnlyProb: 0.05,
+      scaleDisplayVisibleProb: 0.1,
+      depthAmbiguityProb: 0.25,
+    };
+
+    if (imageBuffer.byteLength === 0 || imageBuffer.byteLength > MAX_LIQUID_IMAGE_BYTES) {
+      return cleanDefault;
+    }
+
+    const b64 = arrayBufferToBase64(imageBuffer);
+
+    // 1. Google Decisions API (gemini-decision-2, $0.098/1K frames, 0 output tokens)
+    if (this.env.GEMINI_API_KEY) {
+      try {
+        const res = await this.fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/decisions?key=${encodeURIComponent(this.env.GEMINI_API_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: "gemini-decision-2",
+              input: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: b64,
+                    mediaResolution: "medium",
+                  },
+                },
+              ],
+              questions: {
+                is_food_or_package: { type: "noul", prompt: "Is there food, a drink, or food packaging in this image?" },
+                scene_type: {
+                  type: "choice",
+                  prompt: "Classify the scene type",
+                  choices: [
+                    "single_dish",
+                    "multi_dish_table",
+                    "nutrition_label",
+                    "barcode",
+                    "dish_on_scale",
+                    "packaged_front",
+                    "drink_opaque",
+                    "other",
+                  ],
+                },
+                blur_severity: { type: "score", prompt: "Rate image blur severity from 0 (sharp) to 3 (unreadable)", min: 0, max: 3 },
+                lighting_issue: { type: "choice", prompt: "Lighting issue", choices: ["ok", "too_dark", "overexposed"] },
+                covered_or_closed: { type: "noul", prompt: "Is the food covered by a lid or closed container?" },
+                framing_issue: { type: "choice", prompt: "Framing issue", choices: ["ok", "too_far", "cropped"] },
+                label_readable: { type: "noul", prompt: "If this is a nutrition label, are the numbers clearly readable?" },
+                packaged_front_only: { type: "noul", prompt: "Is this only the front side of retail packaging without nutrition facts?" },
+                scale_display_visible: { type: "noul", prompt: "Is a kitchen scale digital display visible?" },
+                depth_ambiguity: { type: "noul", prompt: "Is it a deep bowl/soup/closed dish where portion depth is ambiguous?" },
+              },
+            }),
+          },
+          2500,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { decisions?: Record<string, Record<string, unknown>> };
+          const d = data.decisions ?? {};
+          const numOf = (k: string, f: string, fallback: number) => {
+            const v = Number(d[k]?.[f]);
+            return Number.isFinite(v) ? v : fallback;
+          };
+          const probsOf = (k: string) => (d[k]?.probabilities as Record<string, number> | undefined) ?? {};
+          const scene = String(d.scene_type?.choice ?? "single_dish") as PhotoSceneType;
+          return {
+            isFoodOrPackage: numOf("is_food_or_package", "probability", 0.9),
+            sceneType: scene,
+            sceneConfidence: numOf("scene_type", "confidence", 0.75),
+            blurWeightedScore: numOf("blur_severity", "score", 0.3),
+            blurExtremeProb: Number(probsOf("blur_severity")["3"] ?? 0.02),
+            tooDarkProb: Number(probsOf("lighting_issue").too_dark ?? 0.05),
+            overexposedProb: Number(probsOf("lighting_issue").overexposed ?? 0.04),
+            coveredOrClosedProb: numOf("covered_or_closed", "probability", 0.05),
+            tooFarProb: Number(probsOf("framing_issue").too_far ?? 0.05),
+            croppedProb: Number(probsOf("framing_issue").cropped ?? 0.05),
+            labelReadableProb: numOf("label_readable", "probability", 0.85),
+            packagedFrontOnlyProb: numOf("packaged_front_only", "probability", 0.05),
+            scaleDisplayVisibleProb: numOf("scale_display_visible", "probability", 0.1),
+            depthAmbiguityProb: numOf("depth_ambiguity", "probability", 0.25),
+          };
+        }
+      } catch {
+        // Fall through to Liquid AI Decisions d1.3
+      }
+    }
+
+    // 2. Fallback to existing Liquid AI Decisions d1.3 classifyFoodPhoto
+    const liquid = await this.classifyFoodPhoto(imageBuffer, mimeType, undefined, "triage");
+    if (liquid) {
+      const mapped: PhotoSceneType =
+        liquid.imageKind === "nutrition_label"
+          ? "nutrition_label"
+          : liquid.imageKind === "barcode_only"
+            ? "barcode"
+            : liquid.imageKind === "not_food"
+              ? "other"
+              : "single_dish";
+      return {
+        ...cleanDefault,
+        isFoodOrPackage: liquid.imageKind === "not_food" ? 0.12 : 0.94,
+        sceneType: mapped,
+        sceneConfidence: liquid.confidence,
+        packagedFrontOnlyProb: liquid.isPackagedRetail >= 0.85 && mapped === "single_dish" ? 0.65 : 0.05,
+        depthAmbiguityProb: liquid.likelyHiddenFats >= 0.65 ? 0.72 : 0.25,
+      };
+    }
+
+    return cleanDefault;
+  }
+
+  /**
+   * Stage 2 detailed photo parse with ingredient min/max gram intervals, kitchen scale OCR,
+   * and optional Frame-1 Russian text summary for multi-photo sessions (zero stored images).
+   */
+  async parsePhotoDetailed(
+    imageBuffer: ArrayBuffer,
+    mimeType: string,
+    opts: {
+      userId: string;
+      mediaResolution: "medium" | "high";
+      sceneType: PhotoSceneType;
+      secondFrameSummary?: string;
+    },
+  ): Promise<{
+    dishSummary: string;
+    imageKind: AiPhotoParseResult["imageKind"];
+    items: Array<AiParsedItemDraft & { gramsMin?: number; gramsMax?: number; visibility?: number }>;
+    visualVisibility: number;
+    kitchenScaleOcr?: KitchenScaleOcr;
+    needsHiddenFatAudit: boolean;
+    labelData?: AiPhotoParseResult["labelData"];
+    barcodeEan?: string | null;
+    providerModel: string;
+    latencyMs: number;
+  } | null> {
+    const t0 = Date.now();
+    const b64 = arrayBufferToBase64(imageBuffer);
+    const frame2Note = opts.secondFrameSummary
+      ? `\nКОНТЕКСТ ПЕРВОГО КАДРА (уточни массу и состав, не создавай дубликат):\n${opts.secondFrameSummary}\n`
+      : "";
+    const prompt = [
+      "Разбери фото еды/этикетки/весов на русском языке. НЕ вычисляй финальные итоги дня.",
+      `Подсказка сцены: ${opts.sceneType}.`,
+      frame2Note,
+      "Верни строго JSON:",
+      '{"dishSummary":"короткое название блюда","imageKind":"plate|nutrition_label|barcode_only|mixed_food_and_pack|not_food","visualVisibility":0.75,"barcodeEan":null,"needsHiddenFatAudit":true,"kitchenScaleOcr":{"detected":false,"readingValue":0,"unit":"g","ocrConfidence":0,"vesselOnScale":false},"items":[{"name":"ингредиент","grams":180,"gramsMin":135,"gramsMax":230,"state":"cooked_boiled|cooked_dry_heat|raw_dry|as_packaged","category":"grain_cooked|meat_fish_cooked|dairy|fruit_veg|oil_fat|sauce|prepared_dish|beverage|other","visibility":0.8,"isHiddenFat":false,"fallbackPer100g":{"kcal":165,"proteinG":31,"fatG":3.6,"carbsG":0,"fiberG":0}}]}',
+    ].join("\n");
+
+    const model = this.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+    if (this.env.GEMINI_API_KEY) {
+      try {
+        const res = await this.fetchWithTimeout(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.env.GEMINI_API_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              generationConfig: {
+                temperature: 0.1,
+                maxOutputTokens: 1200,
+                responseMimeType: "application/json",
+              },
+              contents: [
+                {
+                  parts: [
+                    { text: prompt },
+                    { inlineData: { mimeType, data: b64 } },
+                  ],
+                },
+              ],
+            }),
+          },
+          12_000,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+          const parsed = extractJsonObject<{
+            dishSummary?: string;
+            imageKind?: AiPhotoParseResult["imageKind"];
+            visualVisibility?: number;
+            barcodeEan?: string | null;
+            needsHiddenFatAudit?: boolean;
+            kitchenScaleOcr?: KitchenScaleOcr;
+            items?: Array<AiParsedItemDraft & { gramsMin?: number; gramsMax?: number; visibility?: number }>;
+            labelData?: AiPhotoParseResult["labelData"];
+          }>(rawText);
+          if (parsed && Array.isArray(parsed.items)) {
+            return {
+              dishSummary: String(parsed.dishSummary ?? "").slice(0, 120),
+              imageKind: parsed.imageKind ?? "plate",
+              items: parsed.items.slice(0, 12),
+              visualVisibility: typeof parsed.visualVisibility === "number" ? parsed.visualVisibility : 0.72,
+              kitchenScaleOcr: parsed.kitchenScaleOcr,
+              needsHiddenFatAudit: Boolean(parsed.needsHiddenFatAudit ?? true),
+              labelData: parsed.labelData,
+              barcodeEan: parsed.barcodeEan ?? null,
+              providerModel: model,
+              latencyMs: Date.now() - t0,
+            };
+          }
+        }
+      } catch {
+        // Fall through to legacy parsePhotoWithVlm multi-provider chain
+      }
+    }
+
+    const legacy = await this.analyzeFoodPhoto(imageBuffer, mimeType, undefined, opts.userId);
+    if (!legacy) return null;
+    return {
+      dishSummary: legacy.items.map((i: AiParsedItemDraft) => i.name).slice(0, 3).join(", ") || "Блюдо по фото",
+      imageKind: legacy.imageKind,
+      items: legacy.items.map((i: AiParsedItemDraft) => ({
+        ...i,
+        gramsMin: Math.max(1, Math.round(i.grams * 0.75)),
+        gramsMax: Math.round(i.grams * 1.25),
+        visibility: 0.72,
+      })),
+      visualVisibility: 0.72,
+      needsHiddenFatAudit: legacy.needsHiddenFatAudit,
+      labelData: legacy.labelData,
+      barcodeEan: legacy.barcodeEan,
+      providerModel: legacy.providerModel,
+      latencyMs: Date.now() - t0,
+    };
   }
 }

@@ -55,6 +55,14 @@ import {
   type TelegramUpdate,
 } from "./TelegramClient";
 import { TelegramLinkService, type TelegramLinkRow } from "./TelegramLinkService";
+import { TelegramAuthService } from "./TelegramAuthService";
+import { PhotoSessionService } from "./PhotoSessionService";
+import { notifyUserSync } from "./UserSyncNotifier";
+import {
+  parseGs1DataMatrixToEan13,
+  type ClarificationQuestion,
+  type PhotoDraftState,
+} from "@tyaga-app/core/domain/PhotoAnalysisEngine";
 
 const DAY_TYPE_LABEL: Readonly<Record<DupDayType, string>> = {
   legs: "День ног +12%",
@@ -73,6 +81,62 @@ const SLOT_LABEL: Readonly<Record<MealSlot, string>> = {
   post_workout: "После тренировки",
   other: "Приём пищи",
 };
+
+function formatPhotoDraftCardHtml(
+  draft: PhotoDraftState,
+  questions: readonly ClarificationQuestion[],
+): string {
+  const sigmaChanged = draft.initialSigmaKcal > draft.sigmaKcal + 5;
+  const sigmaText = sigmaChanged
+    ? `±${Math.round(draft.initialSigmaKcal)} → ±${Math.round(draft.sigmaKcal)} ккал`
+    : `±${Math.round(draft.sigmaKcal)} ккал`;
+  const lines = [
+    `📸 <b>${escapeTelegramHtml(draft.dishSummary)} · ~${Math.round(draft.totalMacros.kcal)} ккал</b> <i>(${sigmaText})</i>`,
+    `Б ${Math.round(draft.totalMacros.proteinG)} г · Ж ${Math.round(draft.totalMacros.fatG)} г · У ${Math.round(draft.totalMacros.carbsG)} г · Клетчатка ${Math.round(draft.totalMacros.fiberG)} г`,
+    "",
+    ...draft.ingredients.slice(0, 6).map(
+      (i) => `• ${escapeTelegramHtml(i.name)} — ${Math.round(i.grams)} г (${Math.round((i.per100g.kcal * i.grams) / 100)} ккал)`,
+    ),
+  ];
+  if (questions.length > 0) {
+    lines.push("", `❓ <b>${escapeTelegramHtml(questions[0].promptRu)}</b>`);
+  } else if (draft.clarificationApplied) {
+    lines.push("", "✨ <i>Точность улучшена — учтём в TDEE точнее.</i>");
+  }
+  return lines.join("\n");
+}
+
+function buildPhotoDraftMarkup(
+  shortId: string,
+  questions: readonly ClarificationQuestion[],
+  allowSecondFrame: boolean,
+  env: Env,
+): TelegramReplyMarkup {
+  const rows: TelegramInlineButton[][] = [];
+  for (const q of questions.slice(0, 2)) {
+    const btns = q.options.slice(0, 4).map((opt) => ({
+      text: opt.labelRu.slice(0, 26),
+      callback_data: `p:${shortId}:${q.id}:${opt.id}`.slice(0, 64),
+    }));
+    if (btns.length <= 2) {
+      rows.push(btns);
+    } else {
+      rows.push(btns.slice(0, 2));
+      rows.push(btns.slice(2, 4));
+    }
+  }
+  const bottom: TelegramInlineButton[] = [
+    { text: "✓ Записать как есть", callback_data: `pc:${shortId}` },
+  ];
+  if (allowSecondFrame) {
+    bottom.push({ text: "📷 2-й ракурс / этикетка", callback_data: `p2:${shortId}` });
+  }
+  rows.push(bottom);
+  if (env.TG_MINI_APP_URL?.trim()) {
+    rows.push([{ text: "✎ Править состав в Mini App", web_app: { url: env.TG_MINI_APP_URL.trim() } }]);
+  }
+  return { inline_keyboard: rows };
+}
 
 function renderProgressBar(current: number, target: number, width = 10): string {
   const ratio = target > 0 ? Math.max(0, Math.min(1, current / target)) : 0;
@@ -349,27 +413,99 @@ export async function processTelegramUpdate(
   const text = (msg.text ?? msg.caption ?? "").trim();
   const parsedCmd = parseSlashCommand(text);
 
-  // Handle /start lnk_<token> before link lookup (supports /start@TyagaFitBot lnk_<token>)
-  const linkMatch = parsedCmd?.cmd === "start" ? parsedCmd.args.match(/^lnk_([A-Za-z0-9_-]{20,60})$/) : null;
+  // Handle /start lnk_<token> or log_<token> with explicit RFC 8628 confirmation
+  const linkMatch = parsedCmd?.cmd === "start" ? parsedCmd.args.match(/^(lnk|log)_([A-Za-z0-9_-]{16,60})$/) : null;
   if (linkMatch) {
-    const res = await links.consumeLinkToken(linkMatch[1], tgUserId, chatId, msg.from.username);
-    if (!res.ok) {
-      const reasonRu =
-        res.reason === "telegram_already_linked_to_other_account"
-          ? "Этот Telegram уже привязан к другому аккаунту. Сначала отвяжи его в настройках «Тяги»."
-          : "Ссылка истекла или уже использована. Создай новую в настройках приложения «Тяга».";
-      await client.sendMessage(chatId, `⚠️ ${escapeTelegramHtml(reasonRu)}`);
+    const tgAuth = new TelegramAuthService(env);
+    const lookup = await tgAuth.lookupForBotConfirmation(
+      { kind: "deep_link", value: linkMatch[2] },
+      tgUserId,
+    );
+    if (!lookup.ok) {
+      await client.sendMessage(
+        chatId,
+        "⚠️ Ссылка истекла или уже использована. Создай новую на сайте «Тяги».",
+      );
       return;
     }
-    const mergedNote = res.mergedFromShadow
-      ? "\nТвои прошлые записи из бота бережно перенесены в основной аккаунт."
-      : "";
+    const actionTitle =
+      lookup.purpose === "login_tg_to_web"
+        ? "Войти на сайт «Тяги» с этим Telegram?"
+        : `Подключить этот Telegram к аккаунту ${escapeTelegramHtml(lookup.maskedEmail)}?`;
+    const btnYes = lookup.purpose === "login_tg_to_web" ? "✅ Да, это я вхожу" : "✅ Да, подключить";
     await client.sendMessage(
       chatId,
-      `✅ <b>Telegram подключён к «Тяге».</b>${escapeTelegramHtml(mergedNote)}\nОткрой полноценный трекер кнопкой ниже или пиши еду прямо сюда:\n<code>200г гречки вареной, 180г куриной грудки</code>`,
-      miniAppMarkup(env),
+      [
+        `🔐 <b>${actionTitle}</b>`,
+        `Устройство: ${escapeTelegramHtml(lookup.deviceLabel)} · ${escapeTelegramHtml(lookup.cityHint)}`,
+      ].join("\n"),
+      {
+        inline_keyboard: [
+          [
+            { text: btnYes, callback_data: `ac:${lookup.tokenId}:1` },
+            { text: "❌ Это не я", callback_data: `ac:${lookup.tokenId}:0` },
+          ],
+        ],
+      },
     );
     return;
+  }
+
+  // Handle 6-digit auth/link code directly (RFC 8628 phishing defense)
+  if (/^\d{6}$/.test(text)) {
+    const tgAuth = new TelegramAuthService(env);
+    const lookup = await tgAuth.lookupForBotConfirmation(
+      { kind: "short_code", value: text },
+      tgUserId,
+    );
+    if (!lookup.ok) {
+      await client.sendMessage(
+        chatId,
+        lookup.reason === "rate_limited"
+          ? "⏳ Слишком много попыток ввода кода. Подожди 15 минут."
+          : "⚠️ Код не найден или истёк. Запроси новый на сайте «Тяги».",
+      );
+      return;
+    }
+    const actionTitle =
+      lookup.purpose === "login_tg_to_web"
+        ? "Подтвердить вход на сайт «Тяги»?"
+        : `Привязать Telegram к аккаунту ${escapeTelegramHtml(lookup.maskedEmail)}?`;
+    await client.sendMessage(
+      chatId,
+      [
+        `🔐 <b>${actionTitle}</b>`,
+        `Устройство: ${escapeTelegramHtml(lookup.deviceLabel)} · ${escapeTelegramHtml(lookup.cityHint)}`,
+      ].join("\n"),
+      {
+        inline_keyboard: [
+          [
+            { text: lookup.purpose === "login_tg_to_web" ? "✅ Да, это я вхожу" : "✅ Да, подключить", callback_data: `ac:${lookup.tokenId}:1` },
+            { text: "❌ Это не я", callback_data: `ac:${lookup.tokenId}:0` },
+          ],
+        ],
+      },
+    );
+    return;
+  }
+
+  // Handle GS1 DataMatrix («Честный ЗНАК») text scan
+  if (text.length >= 12 && (text.startsWith("]d2") || text.startsWith("010") || text.startsWith("(01)"))) {
+    const gs1 = parseGs1DataMatrixToEan13(text);
+    if (gs1.valid) {
+      const tempRepo = new NutritionSyncV2Repository(env.DB, (await links.ensureShadowAccount(tgUserId, chatId, msg.from.first_name, msg.from.username)).user_id);
+      const lookup = await catalog.lookupBarcode(gs1.ean13, tempRepo);
+      if (lookup.match) {
+        const g = lookup.match.defaultPackageGrams ?? 100;
+        const calc = buildEntryMacrosAndUncertainty(lookup.match.macrosPer100g, g, "verified_barcode");
+        await client.sendMessage(
+          chatId,
+          `🏷 <b>${escapeTelegramHtml(lookup.match.canonicalName)}</b> (${gs1.ean13})\n${Math.round(calc.macros.kcal)} ккал / ${g} г · Б ${Math.round(calc.macros.proteinG)} · Ж ${Math.round(calc.macros.fatG)} · У ${Math.round(calc.macros.carbsG)}`,
+          miniAppMarkup(env, "📱 Открыть и записать"),
+        );
+        return;
+      }
+    }
   }
 
   // Ensure account exists (shadow onboarding for Telegram-first users)
@@ -683,16 +819,95 @@ export async function processTelegramUpdate(
     return;
   }
 
-  // Handle Photo (ephemeral RAM -> VLM plate / label / barcode / mixed)
+  // Handle Photo (3-stage ephemeral pipeline: triage -> VLM + FTS5 + NUT-01..14 -> VoI chips)
   if (msg.photo && msg.photo.length > 0) {
     await client.sendChatAction(chatId, "typing");
-    const placeholder = await client.sendMessage(chatId, "⏳ <i>Разбираю фото…</i>");
+    const placeholder = await client.sendMessage(chatId, "⏳ <i>Оцениваю качество и состав фото…</i>");
     const best = msg.photo[msg.photo.length - 1];
     const bytes = await client.getFileBytes(best.file_id);
     if (!bytes) {
       await client.sendMessage(chatId, "Не удалось скачать фото — попробуй ещё раз.");
       return;
     }
+
+    // Check if user is sending a 2nd angle / nutrition label for an active clarification session
+    const photoSvc = new PhotoSessionService(env, undefined, fetchImpl);
+    const openSecondFrame = await photoSvc.findAwaitingSecondFrameSession(userId);
+    if (openSecondFrame) {
+      const merged = await photoSvc.applySecondFrame(userId, openSecondFrame.session_id, bytes, "image/jpeg");
+      if (merged.ok) {
+        const cardText = formatPhotoDraftCardHtml(merged.draft, merged.questions);
+        const cardMarkup = buildPhotoDraftMarkup(merged.shortId, merged.questions, merged.draft.allowSecondFrame, env);
+        if (placeholder.messageId) {
+          await client.editMessageText(chatId, placeholder.messageId, cardText, cardMarkup);
+        } else {
+          await client.sendMessage(chatId, cardText, cardMarkup);
+        }
+        return;
+      }
+    }
+
+    const stageRes = await photoSvc.analyzePhoto({
+      userId,
+      imageBuffer: bytes,
+      mimeType: "image/jpeg",
+      logDate: resolvedDate.logDate,
+      mealSlot: clock.hour < 11 ? "breakfast" : clock.hour < 16 ? "lunch" : clock.hour < 21 ? "dinner" : "snack",
+      sourceSurface: "telegram_chat",
+      chatId,
+      chatMessageId: msg.message_id,
+      tzOffsetMin: resolvedDate.tzOffsetMin,
+      localTimeHhmm: resolvedDate.localTimeHhmm,
+      bmrKcal: accCtx.bmrKcal,
+      targetKcal: macroTargets.targetKcal,
+    });
+
+    if (stageRes.status === "reject_reshoot" || stageRes.status === "front_pack_prompt") {
+      const textMsg = `📷 ${escapeTelegramHtml(stageRes.userMessageRu ?? "Попробуйте переснять кадр.")}`;
+      if (placeholder.messageId) {
+        await client.editMessageText(chatId, placeholder.messageId, textMsg, miniAppMarkup(env, "📱 Открыть сканер / поиск"));
+      } else {
+        await client.sendMessage(chatId, textMsg);
+      }
+      return;
+    }
+
+    if (stageRes.status === "committed" && stageRes.committedEntry) {
+      const agg = await syncRepo.recomputeDay(resolvedDate.logDate, { trainingDayType });
+      const html = formatMealCardHtml(
+        stageRes.committedEntry.displayName,
+        [stageRes.committedEntry],
+        agg,
+        macroTargets.targetKcal,
+        macroTargets,
+        null,
+        true,
+        resolvedDate.rolledToYesterday,
+      );
+      if (placeholder.messageId) {
+        await client.editMessageText(chatId, placeholder.messageId, html, {
+          inline_keyboard: [[{ text: "↩️ Отменить", callback_data: `u:${stageRes.committedEntry.id}` }]],
+        });
+      }
+      return;
+    }
+
+    if (stageRes.status === "awaiting_clarification" && stageRes.draft && stageRes.shortId) {
+      const cardText = formatPhotoDraftCardHtml(stageRes.draft, stageRes.questions ?? []);
+      const cardMarkup = buildPhotoDraftMarkup(
+        stageRes.shortId,
+        stageRes.questions ?? [],
+        stageRes.draft.allowSecondFrame,
+        env,
+      );
+      if (placeholder.messageId) {
+        await client.editMessageText(chatId, placeholder.messageId, cardText, cardMarkup);
+      } else {
+        await client.sendMessage(chatId, cardText, cardMarkup);
+      }
+      return;
+    }
+
     const userHash = await anonymizeUserHash(userId);
     const parsed = await ai.analyzeFoodPhoto(bytes, "image/jpeg", msg.caption, userHash);
     if (!parsed || parsed.imageKind === "not_food") {
@@ -1507,12 +1722,107 @@ async function handleCallback(
   const data = cb.data ?? "";
   const chatId = cb.message?.chat.id ?? cb.from.id;
   const msgId = cb.message?.message_id;
+
+  // RFC 8628 Auth / Link confirmation callback (works even before shadow link exists)
+  if (data.startsWith("ac:")) {
+    const parts = data.split(":");
+    const tokenId = parts[1];
+    const approved = parts[2] === "1";
+    const tgAuth = new TelegramAuthService(env);
+    const res = await tgAuth.resolveBotConfirmation(tokenId, cb.from.id, chatId, cb.from.username, approved);
+    if (!res.ok) {
+      if (msgId) await client.editMessageText(chatId, msgId, "⚠️ Запрос истёк или уже обработан.");
+      await client.answerCallbackQuery(cb.id, "Истекло");
+      return;
+    }
+    if (res.action === "rejected") {
+      if (msgId) await client.editMessageText(chatId, msgId, "🛡 Запрос отклонён. Доступ не предоставлен.");
+      await client.answerCallbackQuery(cb.id, "Отклонено");
+      return;
+    }
+    if (res.action === "login_confirmed") {
+      if (msgId) await client.editMessageText(chatId, msgId, "✅ Вход подтверждён! Вернись в браузер — сайт «Тяги» откроется автоматически.");
+      await client.answerCallbackQuery(cb.id, "Подтверждено");
+      return;
+    }
+    if (res.action === "needs_merge") {
+      if (msgId) {
+        await client.editMessageText(
+          chatId,
+          msgId,
+          "🔀 В обоих аккаунтах уже есть записи. Открой настройки «Тяги» на сайте, чтобы просмотреть сводку и подтвердить слияние без потерь.",
+          miniAppMarkup(env, "📱 Открыть Mini App"),
+        );
+      }
+      await client.answerCallbackQuery(cb.id, "Нужно слияние");
+      return;
+    }
+    if (msgId) {
+      await client.editMessageText(
+        chatId,
+        msgId,
+        "✅ <b>Telegram подключён к «Тяге».</b> Записи сразу видны на сайте и в боте.",
+        miniAppMarkup(env),
+      );
+    }
+    await client.answerCallbackQuery(cb.id, "Подключено!");
+    return;
+  }
+
   const linkRow = await links.getActiveLinkByTelegramId(cb.from.id);
   if (!linkRow) {
     await client.answerCallbackQuery(cb.id, "Сначала запусти /start");
     return;
   }
   const syncRepo = new NutritionSyncV2Repository(env.DB, linkRow.user_id);
+
+  // Interactive 3-stage photo clarification callbacks (callback_data <= 24B, always <= 64B!)
+  if (data.startsWith("p:")) {
+    const [, shortId, qId, optId] = data.split(":");
+    const photoSvc = new PhotoSessionService(env);
+    const res = await photoSvc.applyChip(linkRow.user_id, shortId, qId, optId);
+    if (!res.ok) {
+      await client.answerCallbackQuery(cb.id, res.error);
+      return;
+    }
+    if (msgId) {
+      await client.editMessageText(
+        chatId,
+        msgId,
+        formatPhotoDraftCardHtml(res.draft, res.questions),
+        buildPhotoDraftMarkup(res.shortId, res.questions, res.draft.allowSecondFrame, env),
+      );
+    }
+    await client.answerCallbackQuery(cb.id, `±${Math.round(res.draft.sigmaKcal)} ккал`);
+    return;
+  }
+  if (data.startsWith("pc:")) {
+    const shortId = data.slice(3);
+    const photoSvc = new PhotoSessionService(env);
+    const res = await photoSvc.commitSession(linkRow.user_id, shortId);
+    if (!res.ok) {
+      await client.answerCallbackQuery(cb.id, res.error);
+      return;
+    }
+    if (msgId) {
+      await client.editMessageText(
+        chatId,
+        msgId,
+        `✅ <b>${escapeTelegramHtml(res.entry.displayName)}</b> записано · ~${Math.round(res.entry.macros.kcal)} ккал (±${Math.round(res.entry.sigmaKcal)} ккал)`,
+        { inline_keyboard: [[{ text: "↩️ Отменить", callback_data: `u:${res.entry.id}` }]] },
+      );
+    }
+    await client.answerCallbackQuery(cb.id, "Записано!");
+    return;
+  }
+  if (data.startsWith("p2:")) {
+    const shortId = data.slice(3);
+    const photoSvc = new PhotoSessionService(env);
+    await photoSvc.markAwaitingSecondFrame(linkRow.user_id, shortId);
+    await client.sendMessage(chatId, "📷 Пришли 2-е фото (сбоку, этикетку БЖУ или весы) — объединю с текущим блюдом без дубликата.");
+    await client.answerCallbackQuery(cb.id, "Жду 2-е фото");
+    return;
+  }
 
   if (data.startsWith("u:")) {
     const entryId = data.slice(2);
@@ -1783,13 +2093,15 @@ export async function runTelegramNutritionCron(
     .run();
   const cleanedUpdates = delRes.meta?.changes ?? 0;
 
-  // 2. Clean expired unconsumed link tokens
+  // 2. Clean expired unconsumed link tokens, photo sessions, auth tokens & merge archive
   await env.DB.prepare(
     "DELETE FROM telegram_link_tokens WHERE expires_at_ms < ? AND consumed_at_ms IS NULL",
   )
     .bind(nowMs)
     .run()
     .catch(() => {});
+  await new PhotoSessionService(env).cleanupExpiredArtifacts(nowMs);
+  notifyUserSync(env, undefined, "", nowMs, "cron");
 
   // 3. Consensus promotion on isolated catalog DB
   const catalog = new FoodCatalogService(env.CATALOG_DB, fetchImpl);

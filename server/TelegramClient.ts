@@ -104,6 +104,16 @@ export async function verifyMiniAppInitData(
   | { valid: false; reason: string }
 > {
   if (!initData || !botToken) return { valid: false, reason: "missing_params" };
+  // Reject duplicate keys in raw initData query string (parameter smuggling guard)
+  const seenKeys = new Set<string>();
+  for (const part of initData.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const decodedKey = decodeURIComponent(rawKey);
+    if (seenKeys.has(decodedKey)) return { valid: false, reason: "duplicate_key" };
+    seenKeys.add(decodedKey);
+  }
   const params = new URLSearchParams(initData);
   const hash = params.get("hash");
   if (!hash || !/^[a-f0-9]{64}$/i.test(hash)) return { valid: false, reason: "missing_hash" };

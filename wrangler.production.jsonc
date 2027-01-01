@@ -42,6 +42,10 @@
 			{
 				"name": "REST_TIMER_DO",
 				"class_name": "RestTimerCoordinator"
+			},
+			{
+				"name": "USER_SYNC_DO",
+				"class_name": "UserSyncCoordinator"
 			}
 		]
 	},
@@ -50,6 +54,12 @@
 			"tag": "v1",
 			"new_sqlite_classes": [
 				"RestTimerCoordinator"
+			]
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": [
+				"UserSyncCoordinator"
 			]
 		}
 	],
