@@ -200,7 +200,7 @@ async function loadAccountContext(db: D1Database, userId: string): Promise<Accou
     trainingLevel: (np?.training_level as NutritionProfile["trainingLevel"]) ?? "intermediate",
     longLevers: Number(np?.long_levers ?? 0) === 1,
   };
-  const goalMode = (np?.goal_mode as GoalMode) ?? "maintenance";
+  const goalMode = ((np?.goal_mode_v2 ?? np?.goal_mode) as GoalMode) ?? "maintenance";
   const est = new AdaptiveTdeeEstimator().estimatePriorTdee(profile);
   const targetKcal = Number(np?.current_target_kcal ?? est.priorTdeeKcal);
   return {
@@ -2160,12 +2160,43 @@ export async function runTelegramNutritionCron(
   const catalog = new FoodCatalogService(env.CATALOG_DB, fetchImpl);
   const promotedProducts = await catalog.promoteConsensusProducts();
 
-  // 4. Per-user nightly auto-close (03:30–03:59 local) & opt-in evening reminders
+  // 4. Auto-close past open days at 00:00 local time for ALL users with open logs (web + Telegram)
+  const openUsersRes = await env.DB.prepare(
+    `SELECT DISTINCT user_id FROM daily_nutrition_logs
+     WHERE day_status = 'open' AND deleted_at_ms IS NULL LIMIT 250`,
+  )
+    .all<{ user_id: string }>()
+    .catch(() => ({ results: [] as Array<{ user_id: string }> }));
+
+  let autoClosedDays = 0;
+  for (const row of openUsersRes.results) {
+    const ctx = await loadAccountContext(env.DB, row.user_id);
+    const clock = localClockInTimeZone(nowMs, ctx.timeZone);
+    const syncRepo = new NutritionSyncV2Repository(env.DB, row.user_id);
+    const pastOpen = await env.DB.prepare(
+      `SELECT log_date FROM daily_nutrition_logs
+       WHERE user_id = ? AND log_date < ? AND day_status = 'open' AND deleted_at_ms IS NULL
+       ORDER BY log_date ASC LIMIT 7`,
+    )
+      .bind(row.user_id, clock.dateIso)
+      .all<{ log_date: string }>()
+      .catch(() => ({ results: [] as Array<{ log_date: string }> }));
+    for (const dayRow of pastOpen.results) {
+      await syncRepo.recomputeDay(dayRow.log_date, {
+        bmrKcal: ctx.bmrKcal,
+        targetKcal: ctx.targetKcal,
+        isNightCutoff: true,
+        nowMs,
+      });
+      autoClosedDays++;
+    }
+  }
+
+  // 5. Per-user opt-in evening reminders (strictly outside 22:00–08:00 quiet hours)
   const linksRes = await env.DB.prepare(
     "SELECT * FROM telegram_links WHERE revoked_at_ms IS NULL AND is_bot_blocked = 0",
   ).all<TelegramLinkRow>();
 
-  let autoClosedDays = 0;
   let remindersSent = 0;
   const tgClient = env.TG_BOT_TOKEN
     ? new TelegramClient(env.TG_BOT_TOKEN, (cid) => new TelegramLinkService(env.DB).markBotBlocked(cid), fetchImpl)
@@ -2175,20 +2206,6 @@ export async function runTelegramNutritionCron(
     const ctx = await loadAccountContext(env.DB, link.user_id);
     const clock = localClockInTimeZone(nowMs, ctx.timeZone);
     const syncRepo = new NutritionSyncV2Repository(env.DB, link.user_id);
-
-    if (clock.hour === 3) {
-      const yesterdayIso = addCalendarDays(clock.dateIso, -1);
-      const yAgg = await syncRepo.getDailyAggregate(yesterdayIso);
-      if (yAgg && yAgg.dayStatus === "open") {
-        await syncRepo.recomputeDay(yesterdayIso, {
-          bmrKcal: ctx.bmrKcal,
-          targetKcal: ctx.targetKcal,
-          isNightCutoff: true,
-          nowMs,
-        });
-        autoClosedDays++;
-      }
-    }
 
     // Opt-in evening reminder (strictly outside 22:00–08:00 quiet hours)
     if (

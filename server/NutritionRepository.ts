@@ -21,7 +21,13 @@ const ENGINE_MODES: readonly EngineMode[] = ["pro", "lite"];
 const FFM_FORMULAS = ["janmahasatian", "boer"] as const;
 const NEAT_LEVELS = ["sedentary", "light", "moderate", "active", "very_active"] as const;
 const TRAINING_LEVELS = ["novice", "intermediate", "advanced"] as const;
-const GOAL_MODES = ["lean_bulk", "recomp", "maintenance", "mini_cut", "cut"] as const;
+const GOAL_MODES = ["bulk", "lean_bulk", "recomp", "maintenance", "mild_cut", "mini_cut", "cut"] as const;
+
+function toLegacyGoalMode(goal: GoalMode): "lean_bulk" | "recomp" | "maintenance" | "mini_cut" | "cut" {
+  if (goal === "bulk") return "lean_bulk";
+  if (goal === "mild_cut") return "cut";
+  return goal;
+}
 const DAY_TYPES = ["legs", "push", "pull", "rest", "deload"] as const;
 const ENERGY_STATUSES = [
   "deficit",
@@ -46,6 +52,7 @@ type NutritionProfileRow = {
   training_level: TrainingLevel;
   long_levers: number;
   goal_mode: GoalMode;
+  goal_mode_v2?: GoalMode | null;
   phase_started_date: string;
   creatine_start_date: string | null;
   creatine_stop_date: string | null;
@@ -63,6 +70,7 @@ type NutritionCheckinRow = {
   engine_mode: EngineMode;
   tdee_status: string;
   goal_mode: GoalMode;
+  goal_mode_v2?: GoalMode | null;
   prior_tdee_kcal: number;
   adaptive_tdee_kcal: number;
   uncertainty_sd_kcal: number | null;
@@ -261,7 +269,7 @@ export class NutritionRepository {
         trainingLevel: profileRow.training_level,
         longLevers: profileRow.long_levers === 1,
       },
-      goalMode: profileRow.goal_mode,
+      goalMode: (profileRow.goal_mode_v2 ?? profileRow.goal_mode) as GoalMode,
       phaseStartedDate: profileRow.phase_started_date,
       creatineStartDate: profileRow.creatine_start_date,
       ...(profileRow.creatine_stop_date ? { creatineStopDate: profileRow.creatine_stop_date } : {}),
@@ -306,9 +314,9 @@ export class NutritionRepository {
           `INSERT INTO nutrition_profiles (
             user_id, sex, age_years, height_cm, baseline_weight_kg, body_fat_pct,
             ffm_formula, neat_level, weekly_training_sessions, training_level, long_levers,
-            goal_mode, phase_started_date, creatine_start_date, creatine_stop_date, carb_cycling_enabled,
+            goal_mode, goal_mode_v2, phase_started_date, creatine_start_date, creatine_stop_date, carb_cycling_enabled,
             current_target_kcal, last_energy_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(user_id) DO UPDATE SET
             sex = excluded.sex,
             age_years = excluded.age_years,
@@ -321,6 +329,7 @@ export class NutritionRepository {
             training_level = excluded.training_level,
             long_levers = excluded.long_levers,
             goal_mode = excluded.goal_mode,
+            goal_mode_v2 = excluded.goal_mode_v2,
             phase_started_date = excluded.phase_started_date,
             creatine_start_date = excluded.creatine_start_date,
             creatine_stop_date = excluded.creatine_stop_date,
@@ -341,6 +350,7 @@ export class NutritionRepository {
           p.weeklyTrainingSessions ?? 5.25,
           p.trainingLevel ?? "intermediate",
           p.longLevers ? 1 : 0,
+          toLegacyGoalMode(state.goalMode),
           state.goalMode,
           state.phaseStartedDate,
           state.creatineStartDate ?? null,
@@ -477,7 +487,7 @@ export class NutritionRepository {
         checkinDate: r.checkin_date,
         engineMode: r.engine_mode,
         tdeeStatus: r.tdee_status,
-        goalMode: r.goal_mode,
+        goalMode: (r.goal_mode_v2 ?? r.goal_mode) as GoalMode,
         priorTdeeKcal: r.prior_tdee_kcal,
         adaptiveTdeeKcal: r.adaptive_tdee_kcal,
         uncertaintySdKcal: r.uncertainty_sd_kcal,
@@ -517,17 +527,18 @@ export class NutritionRepository {
     await this.db
       .prepare(
         `INSERT INTO nutrition_checkins (
-          id, user_id, checkin_date, engine_mode, tdee_status, goal_mode,
+          id, user_id, checkin_date, engine_mode, tdee_status, goal_mode, goal_mode_v2,
           prior_tdee_kcal, adaptive_tdee_kcal, uncertainty_sd_kcal, confidence,
           trend_weight_kg, rate_pct_per_week, next_target_kcal, kcal_delta_hint,
           safety_floor_kcal, safety_floor_hit, achieved_ea_kcal_kg_ffm,
           neat_plateau_detected, diet_break_recommended, diet_break_reason,
           energy_status, capacity_multiplier, adjustment_reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, checkin_date) DO UPDATE SET
           engine_mode = excluded.engine_mode,
           tdee_status = excluded.tdee_status,
           goal_mode = excluded.goal_mode,
+          goal_mode_v2 = excluded.goal_mode_v2,
           prior_tdee_kcal = excluded.prior_tdee_kcal,
           adaptive_tdee_kcal = excluded.adaptive_tdee_kcal,
           uncertainty_sd_kcal = excluded.uncertainty_sd_kcal,
@@ -552,6 +563,7 @@ export class NutritionRepository {
         checkin.checkinDate,
         checkin.engineMode,
         checkin.tdeeStatus,
+        toLegacyGoalMode(checkin.goalMode),
         checkin.goalMode,
         checkin.priorTdeeKcal,
         checkin.adaptiveTdeeKcal,

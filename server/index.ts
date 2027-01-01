@@ -679,7 +679,7 @@ async function handleAuthorizedApi(
           trainingLevel: (np.training_level as NutritionProfile["trainingLevel"]) ?? "intermediate",
           longLevers: Number(np.long_levers ?? 0) === 1,
         };
-        const goalMode = (np.goal_mode as GoalMode) ?? "maintenance";
+        const goalMode = ((np.goal_mode_v2 ?? np.goal_mode) as GoalMode) ?? "maintenance";
         const prior = new AdaptiveTdeeEstimator().estimatePriorTdee(profile);
         const targetKcal = Math.round(Number(np.current_target_kcal ?? prior.priorTdeeKcal));
         const nutritionLogs: DailyNutritionLog[] = (logsRows.results as Array<Record<string, unknown>>).map((r) => ({

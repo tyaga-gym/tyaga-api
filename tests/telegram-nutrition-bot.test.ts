@@ -1256,7 +1256,43 @@ test("Flagship v3: scheduled routine auto-detection, 1-tap cancel/restore workou
     assert.equal(d1.todayWorkout.name, "Ноги и сила");
     assert.ok(d1.todayWorkout.kcalDeltaFromRest > 0);
     assert.ok(d1.todayWorkout.trainingKcalIfActive > d1.todayWorkout.restKcalIfCancelled);
-    assert.equal(d1.bodyAssessment.goalPreviews.length, 5);
+    assert.equal(d1.bodyAssessment.goalPreviews.length, 6);
+
+    // 2b. Verify bulk & mild_cut persistence via goal_mode_v2 + logical ordering
+    const putBulk = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/profile", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ goalMode: "bulk", autoCalculateTarget: true }),
+      }),
+      env,
+    );
+    assert.equal(putBulk.status, 200);
+    const bulkBody = (await putBulk.json()) as { goalMode: string; targetKcal: number };
+    assert.equal(bulkBody.goalMode, "bulk");
+
+    const putMild = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/profile", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ goalMode: "mild_cut", autoCalculateTarget: true }),
+      }),
+      env,
+    );
+    assert.equal(putMild.status, 200);
+    const mildBody = (await putMild.json()) as { goalMode: string; targetKcal: number };
+    assert.equal(mildBody.goalMode, "mild_cut");
+    assert.ok(bulkBody.targetKcal > mildBody.targetKcal);
+
+    // Restore maintenance for the workout cancel/restore checks below
+    await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/profile", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ goalMode: "maintenance", autoCalculateTarget: true }),
+      }),
+      env,
+    );
 
     // 3. Cancel today's workout -> switches to rest day and lowers daily calories
     const cancelRes = await cloudWorker.fetch(
@@ -1374,6 +1410,58 @@ test("Flagship v3: scheduled routine auto-detection, 1-tap cancel/restore workou
     const chatDel = (await chatDelRes.json()) as typeof chatLog;
     assert.ok(chatDel.executedActions.some((a) => a.kind === "delete_entry"));
     assert.equal(chatDel.dashboard.entries.length, 0);
+
+    // AI Chat adds a supplement from catalog & marks it taken, then removes it
+    const chatAddSup = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/ai-chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "добавь витамин д 4000 ме утром и отметь", date: monday }),
+      }),
+      env,
+    );
+    assert.equal(chatAddSup.status, 200);
+    const addedSupJson = (await chatAddSup.json()) as {
+      executedActions: Array<{ kind: string }>;
+      dashboard: { supplements: { stack: Array<{ catalogId?: string; dose: string }> }; supplementsSummary: { total: number; taken: number } };
+    };
+    assert.ok(addedSupJson.executedActions.some((a) => a.kind === "supplement"));
+    assert.ok(addedSupJson.dashboard.supplements.stack.some((s) => s.catalogId === "vitamin-d3"));
+    assert.equal(addedSupJson.dashboard.supplementsSummary.taken, 2);
+
+    const chatRmSup = await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/ai-chat", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ message: "убери витамин д из добавок", date: monday }),
+      }),
+      env,
+    );
+    assert.equal(chatRmSup.status, 200);
+    const rmSupJson = (await chatRmSup.json()) as typeof addedSupJson;
+    assert.ok(!rmSupJson.dashboard.supplements.stack.some((s) => s.catalogId === "vitamin-d3"));
+
+    // Past open days with entries automatically close after 00:00 on dashboard read
+    await cloudWorker.fetch(
+      new Request("https://tyaga.test/api/v2/nutrition/quick-log", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "250г гречки вареной, 200г куриной грудки", date: monday, mealSlot: "lunch" }),
+      }),
+      env,
+    );
+    await env.DB.prepare(
+      "UPDATE daily_nutrition_logs SET day_status = 'open' WHERE user_id = ? AND log_date = ?",
+    )
+      .bind(mainId, monday)
+      .run();
+    await cloudWorker.fetch(new Request(`https://tyaga.test/api/v2/nutrition/dashboard?date=${monday}`, { headers }), env);
+    const afterMidnight = await env.DB.prepare(
+      "SELECT day_status FROM daily_nutrition_logs WHERE user_id = ? AND log_date = ?",
+    )
+      .bind(mainId, monday)
+      .first<{ day_status: string }>();
+    assert.ok(afterMidnight && afterMidnight.day_status !== "open");
   } finally {
     raw.close();
   }

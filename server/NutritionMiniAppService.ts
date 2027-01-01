@@ -50,7 +50,21 @@ import { PreferencesRepository } from "./PreferencesRepository";
 import { InputError } from "./validation";
 
 const MAX_PHOTO_BYTES = 400_000;
-const VALID_GOALS = new Set<GoalMode>(["lean_bulk", "recomp", "maintenance", "mini_cut", "cut"]);
+const VALID_GOALS = new Set<GoalMode>([
+  "bulk",
+  "lean_bulk",
+  "recomp",
+  "maintenance",
+  "mild_cut",
+  "mini_cut",
+  "cut",
+]);
+
+function toLegacyGoalMode(goal: GoalMode): "lean_bulk" | "recomp" | "maintenance" | "mini_cut" | "cut" {
+  if (goal === "bulk") return "lean_bulk";
+  if (goal === "mild_cut") return "cut";
+  return goal;
+}
 const VALID_NEAT = new Set<NeatLevel>(["sedentary", "light", "moderate", "active", "very_active"]);
 const VALID_SLOTS = new Set<MealSlot>([
   "breakfast",
@@ -230,7 +244,8 @@ async function loadAccount(db: D1Database, userId: string): Promise<LoadedAccoun
     trainingLevel: (np?.training_level as NutritionProfile["trainingLevel"]) ?? "intermediate",
     longLevers: Number(np?.long_levers ?? 0) === 1,
   };
-  const goalMode = (np?.goal_mode as GoalMode) ?? "maintenance";
+  const rawGoal = String(np?.goal_mode_v2 ?? np?.goal_mode ?? "maintenance");
+  const goalMode: GoalMode = VALID_GOALS.has(rawGoal as GoalMode) ? (rawGoal as GoalMode) : "maintenance";
   const carbCyclingEnabled =
     np?.carb_cycling_enabled === undefined || np?.carb_cycling_enabled === null
       ? true
@@ -453,6 +468,26 @@ export class NutritionMiniAppService {
     const nowMs = Date.now();
     const clock = localClockInTimeZone(nowMs, acc.timeZone);
     const date = requestedDate && isCalendarDate(requestedDate) ? requestedDate : clock.dateIso;
+
+    // Auto-close any past days still marked 'open' once 00:00 local time has passed
+    const staleOpen = await this.env.DB.prepare(
+      `SELECT log_date FROM daily_nutrition_logs
+       WHERE user_id = ? AND log_date < ? AND day_status = 'open' AND deleted_at_ms IS NULL
+       ORDER BY log_date DESC LIMIT 7`,
+    )
+      .bind(this.userId, clock.dateIso)
+      .all<{ log_date: string }>()
+      .catch(() => ({ results: [] as Array<{ log_date: string }> }));
+    for (const row of staleOpen.results) {
+      await this.syncRepo
+        .recomputeDay(row.log_date, {
+          bmrKcal: acc.bmrKcal,
+          targetKcal: acc.targetKcal,
+          isNightCutoff: true,
+          nowMs,
+        })
+        .catch(() => {});
+    }
 
     const since90d = addCalendarDays(clock.dateIso, -90);
     const since28d = addCalendarDays(clock.dateIso, -28);
@@ -1264,10 +1299,10 @@ export class NutritionMiniAppService {
         `INSERT INTO nutrition_profiles (
           user_id, sex, age_years, height_cm, baseline_weight_kg, ffm_formula,
           neat_level, weekly_training_sessions, training_level, long_levers,
-          goal_mode, phase_started_date, creatine_start_date, creatine_stop_date,
+          goal_mode, goal_mode_v2, phase_started_date, creatine_start_date, creatine_stop_date,
           carb_cycling_enabled, current_target_kcal, last_energy_status,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           sex = excluded.sex,
           age_years = excluded.age_years,
@@ -1276,6 +1311,7 @@ export class NutritionMiniAppService {
           neat_level = excluded.neat_level,
           weekly_training_sessions = excluded.weekly_training_sessions,
           goal_mode = excluded.goal_mode,
+          goal_mode_v2 = excluded.goal_mode_v2,
           carb_cycling_enabled = excluded.carb_cycling_enabled,
           creatine_start_date = excluded.creatine_start_date,
           creatine_stop_date = excluded.creatine_stop_date,
@@ -1292,6 +1328,7 @@ export class NutritionMiniAppService {
         weeklyTrainingSessions,
         acc.profile.trainingLevel,
         acc.profile.longLevers ? 1 : 0,
+        toLegacyGoalMode(goalMode),
         goalMode,
         todayIso,
         creatineStartDate,
